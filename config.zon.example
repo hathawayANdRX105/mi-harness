@@ -1,0 +1,33 @@
+// kymido 配置示例（ZON 格式）。
+//
+// 用法：拷贝到用户级 ~/.config/kymido/config.zon，或项目级 ./.kymido.zon。
+// 分层覆盖（优先级低 → 高，后者覆盖前者）：
+//   内置默认 < 用户 ZON < 项目 ZON < 环境变量(KYMIDO_*) < 命令行(--xxx)
+// 测试隔离：KYMIDO_HOME 重定向配置根；KYMIDO_CONFIG_CONTENT 内联整段 ZON。
+//
+// 当前是「单渠道多模型」：一个 base_url + api_key_env 是渠道，
+// models 是可用模型名列表，当前使用 models[0]。
+//
+// 注意：项目级 .kymido.zon 禁止设 base_url 和 api_key_env（防仓库劫持端点/凭证），
+//       这两项在项目级会被强制忽略。
+.{
+    // 模型 API 端点（OpenAI 兼容的 /chat/completions 基地址）。
+    // 示例: "https://api.openai.com/v1" | "http://127.0.0.1:3211/v1" | "http://127.0.0.1:11434/v1"
+    // 注意: 项目级不可设；末尾不要带 /chat/completions，只到 /v1。
+    .base_url = "https://api.openai.com/v1",
+
+    // 存放 API key 的环境变量名（密钥本身绝不写进配置文件）。
+    // 示例: "KYMIDO_API_KEY"
+    // 注意: 项目级不可设；运行时该环境变量必须存在，否则启动报 MissingApiKey。
+    .api_key_env = "KYMIDO_API_KEY",
+
+    // 可用模型名列表（单渠道多模型）。模型只有名称，以后的每模型配置项再加。
+    // 当前使用第一项 models[0]。
+    // 示例: .{ "gpt-4o-mini", "gpt-4o" }
+    .models = .{ "gpt-4o-mini", "gpt-4o" },
+
+    // 单次 turn 内最大的模型请求次数（防止无限循环）。
+    // 示例: 8
+    // 注意: 到上限后 turn 以 max_iters 结束；太小会过早截断多步任务。
+    .max_iters = 8,
+}

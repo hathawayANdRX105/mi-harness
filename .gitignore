@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+agent-*.jsonl
+agent-*.lock
+agent-*.jsonl.tmp
+.codegraph/
+.tmp/
