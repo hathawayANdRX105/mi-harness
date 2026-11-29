@@ -24,6 +24,14 @@ pub const prompt = "KYMIDO_PROMPT";
 /// 系统用户目录（用于推导默认配置根）。
 pub const user_home = "HOME";
 
+// ---- live 集成测试（tests/live.zig）----
+/// 开关：设为 1 才跑连真实端点的集成测试。
+pub const live = "KYMIDO_LIVE";
+/// live 测试用的模型名（未设置时默认 beam）。
+pub const live_model = "KYMIDO_LIVE_MODEL";
+/// live 测试读取密钥的环境变量名（密钥本身不入库）。
+pub const live_api_key = "WILDTOKEN_API_KEY";
+
 pub fn load(allocator: std.mem.Allocator, environ: std.process.Environ) !Config.Partial {
     var p: Config.Partial = .{};
     for (Config.registry) |binding| {
