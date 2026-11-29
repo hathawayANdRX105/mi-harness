@@ -5,3 +5,5 @@ agent-*.lock
 agent-*.jsonl.tmp
 .codegraph/
 .tmp/
+# 本地项目级配置，不应入库
+.kymido.zon

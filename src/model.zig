@@ -16,9 +16,52 @@ pub const Model = struct {
     pub const Response = struct {
         text: []const u8,
         /// 思维链（reasoning_content 或 reasoning）。只展示与落盘，不回传。
-        /// 内存属于本次请求的 arena，下一次请求后失效。
+        /// 内存由调用方 allocator 拥有，用完调用 deinit。
         reasoning: ?[]const u8 = null,
         tool_calls: []const Tool.Call = &.{},
+
+        /// 释放 text / reasoning / tool_calls 及其字段。调用方 allocator 必须与 request 时一致。
+        pub fn deinit(self: Response, allocator: std.mem.Allocator) void {
+            allocator.free(self.text);
+            if (self.reasoning) |reasoning| allocator.free(reasoning);
+            for (self.tool_calls) |call| {
+                allocator.free(call.id);
+                allocator.free(call.name);
+                allocator.free(call.arguments);
+            }
+            allocator.free(self.tool_calls);
+        }
+
+        /// 深拷贝到 `allocator`，用于把借用内存转成调用方所有权（测试替身也用它）。
+        pub fn clone(self: Response, allocator: std.mem.Allocator) !Response {
+            const text = try allocator.dupe(u8, self.text);
+            errdefer allocator.free(text);
+
+            const reasoning = if (self.reasoning) |r| try allocator.dupe(u8, r) else null;
+            errdefer if (reasoning) |r| allocator.free(r);
+
+            const calls = try allocator.alloc(Tool.Call, self.tool_calls.len);
+            var filled: usize = 0;
+            errdefer {
+                for (calls[0..filled]) |call| {
+                    allocator.free(call.id);
+                    allocator.free(call.name);
+                    allocator.free(call.arguments);
+                }
+                allocator.free(calls);
+            }
+            for (self.tool_calls, 0..) |call, i| {
+                const id = try allocator.dupe(u8, call.id);
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, call.name);
+                errdefer allocator.free(name);
+                const arguments = try allocator.dupe(u8, call.arguments);
+                calls[i] = .{ .id = id, .name = name, .arguments = arguments };
+                filled = i + 1;
+            }
+
+            return .{ .text = text, .reasoning = reasoning, .tool_calls = calls };
+        }
     };
     pub const CallError = error{ OutOfMemory, Failed, Cancelled };
 
@@ -57,8 +100,7 @@ pub const OpenAiModel = struct {
     }
 };
 
-fn request(context: *anyopaque, _allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
-    _ = _allocator;
+fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
     const self: *OpenAiModel = @ptrCast(@alignCast(context));
     _ = self.arena.reset(.retain_capacity);
     const allocator = self.arena.allocator();
@@ -97,10 +139,13 @@ fn request(context: *anyopaque, _allocator: std.mem.Allocator, value: Model.Requ
         std.debug.print("model HTTP {d}: {s}\n", .{ @backingInt(result.status), preview(response_body.written()) });
         return error.Failed;
     }
-    return parseResponse(allocator, response_body.written()) catch |err| {
+    const parsed = parseResponse(allocator, response_body.written()) catch |err| {
         std.debug.print("model response invalid: {s}: {s}\n", .{ @errorName(err), preview(response_body.written()) });
         return err;
     };
+    // 解析用请求 arena；返回给调用方的内存必须由 caller_allocator 拥有，
+    // 这样工具重入模型（subagent）时不会因 arena reset 变成悬垂指针。
+    return parsed.clone(caller_allocator) catch return error.OutOfMemory;
 }
 
 fn preview(bytes: []const u8) []const u8 {

@@ -22,8 +22,20 @@ pub fn load(args: std.process.Args) !Config.Partial {
                 return error.InvalidConfig;
             };
             switch (binding.field) {
-                .base_url => p.base_url = value,
-                .api_key_env => p.api_key_env = value,
+                .base_url => {
+                    if (value.len == 0) {
+                        if (!builtin.is_test) std.debug.print("命令行参数 {s} 不能为空\n", .{binding.cli_flag});
+                        return error.InvalidConfig;
+                    }
+                    p.base_url = value;
+                },
+                .api_key_env => {
+                    if (value.len == 0) {
+                        if (!builtin.is_test) std.debug.print("命令行参数 {s} 不能为空\n", .{binding.cli_flag});
+                        return error.InvalidConfig;
+                    }
+                    p.api_key_env = value;
+                },
                 .max_iters => p.max_iters = std.fmt.parseInt(u32, value, 10) catch {
                     if (!builtin.is_test) std.debug.print("命令行参数 {s}={s} 不是合法整数\n", .{ binding.cli_flag, value });
                     return error.InvalidConfig;

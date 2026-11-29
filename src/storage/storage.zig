@@ -14,7 +14,7 @@ pub const Storage = struct {
     allocator: std.mem.Allocator,
     dir: std.Io.Dir,
 
-    pub const Error = std.mem.Allocator.Error || error{ OpenFailed, ReadFailed, WriteFailed, LockFailed, InvalidHistory };
+    pub const Error = std.mem.Allocator.Error || error{ OpenFailed, ReadFailed, WriteFailed, LockFailed, InvalidHistory, HistoryConflict };
 
     pub fn appendTurn(self: *Storage, agent_id: u64, records: []const Agent.Record) Error!void {
         const filename = try std.fmt.allocPrint(self.allocator, "agent-{d}.jsonl", .{agent_id});
@@ -49,7 +49,11 @@ pub const Storage = struct {
             };
             try validateRecord(&last_id, record);
         }
-        for (records) |record| try validateRecord(&last_id, record);
+        for (records) |record| {
+            // 新记录与已落盘历史冲突：不是文件损坏，而是另一个写者已经追加过。
+            if (record.id <= last_id) return error.HistoryConflict;
+            try validateRecord(&last_id, record);
+        }
 
         var encoded: std.ArrayList(u8) = .empty;
         defer encoded.deinit(self.allocator);
@@ -147,6 +151,19 @@ test "appendTurn/loadHistory：reasoning 往返" {
     try std.testing.expectEqual(@as(usize, 4), loaded.len);
     try std.testing.expectEqualStrings("think", loaded[1].part.reasoning);
     try std.testing.expectEqualStrings("hello", loaded[2].part.assistant);
+}
+
+test "appendTurn：重复追加同一批记录返回 HistoryConflict" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+
+    const records = [_]Agent.Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+        .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .turn_end = .completed } },
+    };
+    try storage.appendTurn(4, &records);
+    try std.testing.expectError(error.HistoryConflict, storage.appendTurn(4, &records));
 }
 
 test "loadHistory：损坏 JSONL 返回 InvalidHistory" {

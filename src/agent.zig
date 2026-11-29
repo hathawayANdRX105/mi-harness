@@ -82,6 +82,7 @@ pub const Agent = struct {
                 .system = system_prompt,
                 .tools = tools,
             }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
+            defer response.deinit(allocator);
 
             if (response.reasoning) |reasoning| {
                 self.append(turn_id, .{ .reasoning = reasoning }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
@@ -190,13 +191,13 @@ const FakeModel = struct {
     index: usize = 0,
 
     fn request(context: *anyopaque, allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
-        _ = allocator;
         _ = value;
         const self: *FakeModel = @ptrCast(@alignCast(context));
         if (self.index >= self.responses.len) return error.Failed;
         const response = self.responses[self.index];
         self.index += 1;
-        return response;
+        // Agent 会按调用方所有权释放响应，所以替身也要返回堆上的深拷贝。
+        return response.clone(allocator) catch return error.OutOfMemory;
     }
 };
 

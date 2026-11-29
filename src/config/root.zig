@@ -301,14 +301,14 @@ test "config.zon.example 是合法 ZON" {
     const source = try a.allocSentinel(u8, text.len, 0);
     @memcpy(source[0..text.len], text);
     var diag: std.zon.parse.Diagnostics = .{ .errors = &.{} };
-    _ = std.zon.parse.fromSlice(Partial, .{
+    const partial = try std.zon.parse.fromSlice(Partial, .{
         .gpa = a,
         .arena = a,
         .source = source,
         .diagnostics = &diag,
-        .ignore_unknown_fields = true,
-    }) catch |e| {
-        std.debug.print("config.zon.example 解析失败: {s}\n", .{@errorName(e)});
-        return error.InvalidExample;
-    };
+        .ignore_unknown_fields = false,
+    });
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", partial.base_url.?);
+    try std.testing.expectEqual(@as(?u32, 8), partial.max_iters);
+    try std.testing.expectEqual(@as(usize, 2), partial.models.?.len);
 }
