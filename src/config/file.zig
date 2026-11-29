@@ -81,7 +81,7 @@ fn readConfigFile(dir: std.Io.Dir, io: std.Io, allocator: std.mem.Allocator, pat
 }
 
 fn parse(allocator: std.mem.Allocator, text: []const u8, path: []const u8) !?Config.Partial {
-    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return null;
+    if (isBlankOrComments(text)) return null;
 
     const source = try allocator.allocSentinel(u8, text.len, 0);
     @memcpy(source[0..text.len], text);
@@ -102,4 +102,16 @@ fn parse(allocator: std.mem.Allocator, text: []const u8, path: []const u8) !?Con
     };
 
     return partial;
+}
+
+/// 空文件或只有 `//` 注释的模板文件都视为「没有配置」。
+fn isBlankOrComments(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, trimmed, "//")) continue;
+        return false;
+    }
+    return true;
 }

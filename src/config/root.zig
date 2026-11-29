@@ -261,6 +261,18 @@ test "空配置文件视为无配置" {
     try std.testing.expect(partial == null);
 }
 
+test "仅注释的配置文件视为无配置" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file.user_file, .data = "// 模板\n// 还没填\n" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const partial = try file.loadUserFrom(a, std.testing.io, tmp.dir, file.user_file);
+    try std.testing.expect(partial == null);
+}
+
 test "rootDir：KYMIDO_HOME 优先，否则 HOME/.config/kymido" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

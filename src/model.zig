@@ -283,21 +283,24 @@ fn parseResponse(allocator: std.mem.Allocator, bytes: []const u8) Model.CallErro
 
     var calls: std.ArrayList(Tool.Call) = .empty;
     if (msg.object.get("tool_calls")) |tc| {
-        if (tc != .array) return error.Failed;
-        for (tc.array.items) |item| {
-            if (item != .object) return error.Failed;
+        // 部分兼容服务会显式返回 "tool_calls": null，等同于没有工具调用。
+        if (tc != .null) {
+            if (tc != .array) return error.Failed;
+            for (tc.array.items) |item| {
+                if (item != .object) return error.Failed;
 
-            const id = stringField(item, "id") orelse return error.Failed;
-            const function = item.object.get("function") orelse return error.Failed;
-            if (function != .object) return error.Failed;
+                const id = stringField(item, "id") orelse return error.Failed;
+                const function = item.object.get("function") orelse return error.Failed;
+                if (function != .object) return error.Failed;
 
-            const name = stringField(function, "name") orelse return error.Failed;
-            const arguments = stringField(function, "arguments") orelse "{}";
-            try calls.append(allocator, .{
-                .id = try allocator.dupe(u8, id),
-                .name = try allocator.dupe(u8, name),
-                .arguments = try allocator.dupe(u8, arguments),
-            });
+                const name = stringField(function, "name") orelse return error.Failed;
+                const arguments = stringField(function, "arguments") orelse "{}";
+                try calls.append(allocator, .{
+                    .id = try allocator.dupe(u8, id),
+                    .name = try allocator.dupe(u8, name),
+                    .arguments = try allocator.dupe(u8, arguments),
+                });
+            }
         }
     }
 
@@ -388,4 +391,12 @@ test "历史回放：content 与多个 tool_calls 合并成一条 assistant 消�
     try std.testing.expectEqualStrings("plan", assistant.object.get("content").?.string);
     try std.testing.expectEqual(@as(usize, 2), assistant.object.get("tool_calls").?.array.items.len);
     try std.testing.expectEqualStrings("tool", messages.items[2].object.get("role").?.string);
+}
+
+test "parseResponse：tool_calls 为 null 时视为无工具调用" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try parseResponse(arena.allocator(), "{\"choices\":[{\"message\":{\"content\":\"hi\",\"tool_calls\":null}}]}");
+    try std.testing.expectEqualStrings("hi", r.text);
+    try std.testing.expectEqual(@as(usize, 0), r.tool_calls.len);
 }

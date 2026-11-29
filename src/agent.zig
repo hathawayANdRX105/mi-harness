@@ -67,6 +67,21 @@ pub const Agent = struct {
         self.next_id += 1;
     }
 
+    /// 失败时把内存记录回滚到 `len`，保证与磁盘历史一致。
+    pub fn rollbackTo(self: *Agent, len: usize) void {
+        const allocator = self.allocator orelse return;
+        var i = len;
+        while (i < self.records.items.len) : (i += 1) deinitPart(allocator, self.records.items[i].part);
+        self.records.shrinkRetainingCapacity(len);
+
+        self.next_id = 1;
+        self.next_turn_id = 1;
+        for (self.records.items) |record| {
+            self.next_id = @max(self.next_id, std.math.add(u64, record.id, 1) catch std.math.maxInt(u64));
+            self.next_turn_id = @max(self.next_turn_id, std.math.add(u64, record.turn_id, 1) catch std.math.maxInt(u64));
+        }
+    }
+
     /// 一个 turn：请求 -> 有工具调用就执行 -> 重复，直到模型停止或用完迭代预算。
     pub fn run(self: *Agent, model: *const Model, tools: []const Tool, input: []const u8, max_iters: u32) StopReason {
         const allocator = self.allocator orelse return .{ .failed = "no allocator" };

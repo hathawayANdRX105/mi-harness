@@ -23,6 +23,6 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run config tests");
+    const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_tests.step);
 }

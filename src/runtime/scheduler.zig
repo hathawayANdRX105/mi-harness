@@ -47,7 +47,10 @@ pub const Scheduler = struct {
         const history_start = agent.records.items.len;
         const reason = agent.run(self.model, self.tools, input, self.max_iters);
 
-        try self.storage.appendTurn(agent_id, agent.records.items[history_start..]);
+        self.storage.appendTurn(agent_id, agent.records.items[history_start..]) catch |err| {
+            agent.rollbackTo(history_start);
+            return err;
+        };
         return reason;
     }
 };
