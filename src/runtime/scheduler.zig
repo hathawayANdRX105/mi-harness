@@ -104,10 +104,10 @@ pub const Scheduler = struct {
 
     /// 跑一个 turn：Agent 的循环往 records 里追加，然后把新增部分落盘。
     /// 返回新增的记录，避免调用方自己记 start 下标再去翻 Agent 内部。
-    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8) Error!Turn {
+    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, sink: ?Model.Sink) Error!Turn {
         const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
         const history_start = agent.records.items.len;
-        const reason = agent.run(self.model, self.tools, input, self.max_iters);
+        const reason = agent.run(self.model, self.tools, input, self.max_iters, sink);
 
         self.storage.appendTurn(agent_id, agent.records.items[history_start..]) catch |err| {
             agent.rollbackTo(history_start);

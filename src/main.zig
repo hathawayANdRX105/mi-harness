@@ -103,7 +103,7 @@ fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler) !void
 fn runOnce(scheduler: *Scheduler, prompt: []const u8) !void {
     try scheduler.restore(cli_agent_id);
 
-    const turn = try scheduler.runTurn(cli_agent_id, prompt);
+    const turn = try scheduler.runTurn(cli_agent_id, prompt, null);
     switch (turn.reason) {
         .failed => |message| {
             std.debug.print("stop: failed: {s}\n", .{message});

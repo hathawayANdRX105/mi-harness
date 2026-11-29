@@ -83,7 +83,9 @@ pub const Agent = struct {
     }
 
     /// 一个 turn：请求 -> 有工具调用就执行 -> 重复，直到模型停止或用完迭代预算。
-    pub fn run(self: *Agent, model: *const Model, tools: []const Tool, input: []const u8, max_iters: u32) StopReason {
+    /// `sink` 可选：把模型的增量输出实时交给上层（ACP 写帧、CLI 打印）。
+    /// 循环本身不变——流式是观察，不是控制流。
+    pub fn run(self: *Agent, model: *const Model, tools: []const Tool, input: []const u8, max_iters: u32, sink: ?Model.Sink) StopReason {
         const allocator = self.allocator orelse return .{ .failed = "no allocator" };
         const turn_id = self.next_turn_id;
 
@@ -94,6 +96,7 @@ pub const Agent = struct {
         while (iter < max_iters) : (iter += 1) {
             const response = model.request(allocator, .{
                 .history = self.records.items,
+                .sink = sink,
                 .system = system_prompt,
                 .tools = tools,
             }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
@@ -223,7 +226,7 @@ test "run：记录 reasoning，空 assistant 不落盘" {
     var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
-    const reason = agent.run(&model, &.{}, "hi", 3);
+    const reason = agent.run(&model, &.{}, "hi", 3, null);
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
     try std.testing.expectEqual(@as(usize, 3), agent.records.items.len); // input, reasoning, turn_end
     try std.testing.expectEqualStrings("think", agent.records.items[1].part.reasoning);
@@ -237,7 +240,7 @@ test "run：模型失败也补 turn_end" {
     var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
-    const reason = agent.run(&model, &.{}, "hi", 3);
+    const reason = agent.run(&model, &.{}, "hi", 3, null);
     try std.testing.expect(std.meta.activeTag(reason) == .failed);
     try std.testing.expectEqual(@as(usize, 2), agent.records.items.len); // input, turn_end
     try std.testing.expect(std.meta.activeTag(agent.records.items[1].part) == .turn_end);

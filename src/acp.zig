@@ -5,14 +5,16 @@
 //!
 //! 当前限制（都是有意为之，不是待修 bug）：
 //! - 单线程同步处理：一个 turn 跑完才读下一行，所以 session/cancel 无法中断在途请求。
-//! - 只在 turn 结束后一次性发文本，没有增量 delta（模型层还没有流式接口）。
-//! - session/load 只回放文本记录，工具调用不重建客户端 UI。
+//! - 文本与思维链已实时转发（每帧 flush）；工具调用不重建客户端 UI。
+//! - session/load 只回放文本记录。
 //! - 不支持批量请求（ACP 不需要）；数组请求按单个无效请求处理。
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Agent = @import("agent.zig");
+const Model = @import("model.zig").Model;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
+const Storage = @import("storage/storage.zig").Storage;
 
 const Json = std.json;
 const Value = Json.Value;
@@ -249,6 +251,29 @@ pub const Server = struct {
         try sendResult(writer, a, id, .{ .object = .{} });
     }
 
+    /// 把模型增量实时转成 session/update 帧的 sink。
+    /// 每帧都 flush：stdout 有缓冲，不 flush 客户端就看不到「实时」。
+    /// 写失败只忽略——stdout 坏了在下一帧或收尾 flush 时自然会暴露。
+    const UpdateSink = struct {
+        writer: *std.Io.Writer,
+        a: std.mem.Allocator,
+        session_id: []const u8,
+
+        fn onDelta(context: *anyopaque, delta: Model.Delta) void {
+            const self: *UpdateSink = @ptrCast(@alignCast(context));
+            const kind: []const u8 = switch (delta) {
+                .text => "agent_message_chunk",
+                .reasoning => "agent_thought_chunk",
+            };
+            const text: []const u8 = switch (delta) {
+                .text => |t| t,
+                .reasoning => |r| r,
+            };
+            sendUpdate(self.writer, self.a, self.session_id, kind, text) catch return;
+            self.writer.flush() catch return;
+        }
+    };
+
     fn handleSessionPrompt(self: *Server, writer: *std.Io.Writer, a: std.mem.Allocator, id: Value, params: Value) !void {
         const session_id = stringParam(params, "sessionId") orelse {
             try sendError(writer, a, id, -32602, "session/prompt: sessionId is required");
@@ -270,16 +295,10 @@ pub const Server = struct {
             else => return fail(writer, a, id, err),
         };
 
-        const turn = scheduler.runTurn(agent_id, text) catch |err| return fail(writer, a, id, err);
-
-        // 把本 turn 新增的记录作为 ACP 更新发给客户端。
-        for (turn.added) |record| {
-            switch (record.part) {
-                .reasoning => |thought| try sendUpdate(writer, a, session_id, "agent_thought_chunk", thought),
-                .assistant => |answer| try sendUpdate(writer, a, session_id, "agent_message_chunk", answer),
-                else => {},
-            }
-        }
+        // 模型增量实时转成 session/update 帧；每帧 flush，客户端才能看到「实时」。
+        var sink_ctx = UpdateSink{ .writer = writer, .a = a, .session_id = session_id };
+        const turn = scheduler.runTurn(agent_id, text, .{ .context = &sink_ctx, .onDelta = UpdateSink.onDelta }) catch |err| return fail(writer, a, id, err);
+        // 文本与思维链已由 sink 实时发过，不再重发；工具调用暂不重建 UI。
 
         const stop_reason: []const u8 = switch (turn.reason) {
             .completed => "end_turn",
@@ -418,16 +437,17 @@ fn extractPrompt(allocator: std.mem.Allocator, params: Value) ![]const u8 {
 
 // ---- 测试 ----
 
-const Model = @import("model.zig").Model;
-const Storage = @import("storage/storage.zig").Storage;
-
 /// 固定回答的模型替身：prompt 测试不碰网络。
+/// `emit_text` 非空时先通过 sink 发一个增量，模拟流式。
 const FakeModel = struct {
     text: []const u8 = "hi",
+    emit_text: ?[]const u8 = null,
 
     fn request(context: *anyopaque, allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
-        _ = value;
         const self: *FakeModel = @ptrCast(@alignCast(context));
+        if (value.sink) |sink| {
+            if (self.emit_text) |chunk| sink.emit(.{ .text = chunk });
+        }
         const response = Model.Response{ .text = self.text };
         return response.clone(allocator) catch return error.OutOfMemory;
     }
@@ -445,7 +465,7 @@ const Fixture = struct {
     fn init(self: *Fixture) !void {
         self.tmp = std.testing.tmpDir(.{});
         self.storage = .{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = self.tmp.dir };
-        self.fake = .{};
+        self.fake = .{ .emit_text = "hi" }; // 模拟流式：先发一个增量
         self.model = .{ .context = &self.fake, .request_fn = FakeModel.request };
         self.scheduler = Scheduler.init(std.testing.allocator, &self.storage, &self.model, &.{}, 2);
         self.server = Server.init(std.testing.allocator, std.testing.io, &self.scheduler);
@@ -559,10 +579,11 @@ test "session/new 分配 id，session/prompt 返回 end_turn" {
     const out = try f.call(prompt);
     defer std.testing.allocator.free(out);
 
-    // 先一帧 session/update，再一帧 prompt 响应。
+    // 先一帧 session/update（sink 实时发的增量），再一帧 prompt 响应。
     var lines = std.mem.splitScalar(u8, out, '\n');
     const update = try expectJson(lines.next().?, a);
     try std.testing.expectEqualStrings("session/update", update.object.get("method").?.string);
+    try std.testing.expectEqualStrings("agent_message_chunk", update.object.get("params").?.object.get("update").?.object.get("sessionUpdate").?.string);
     const final = try expectJson(lines.next().?, a);
     try std.testing.expectEqualStrings("end_turn", final.object.get("result").?.object.get("stopReason").?.string);
 }

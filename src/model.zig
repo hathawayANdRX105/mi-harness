@@ -23,6 +23,10 @@ pub const Model = struct {
     pub const Sink = struct {
         context: *anyopaque,
         onDelta: *const fn (context: *anyopaque, delta: Delta) void,
+
+        pub fn emit(self: Sink, delta: Delta) void {
+            self.onDelta(self.context, delta);
+        }
     };
 
     pub const Request = struct {
