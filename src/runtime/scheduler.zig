@@ -14,9 +14,17 @@ pub const Scheduler = struct {
     model: *const Model,
     tools: []const Tool,
     max_iters: u32,
+    /// 已注册的 Agent，key 是 agent id。ACP 的 sessionId 就映射到这里的 id。
     agents: std.AutoHashMapUnmanaged(u64, *Agent.Agent) = .empty,
+    /// 下一个候选 id；新建 Agent 时从这里开始找空位。
+    next_agent_id: u64 = 1,
 
-    pub const Error = std.mem.Allocator.Error || Storage.Error || error{ AgentExists, AgentNotFound };
+    pub const Error = std.mem.Allocator.Error || Storage.Error || error{
+        AgentExists,
+        AgentNotFound,
+        SessionNotFound,
+        IdSpaceExhausted,
+    };
 
     pub fn init(allocator: std.mem.Allocator, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
         return .{ .allocator = allocator, .storage = storage, .model = model, .tools = tools, .max_iters = max_iters };
@@ -32,17 +40,71 @@ pub const Scheduler = struct {
     }
 
     pub fn register(self: *Scheduler, agent: Agent.Agent) Error!void {
-        if (self.agents.contains(agent.id)) return error.AgentExists;
+        // 约定：无论成功失败，agent 的所有权都交给 Scheduler，调用方不要再 deinit。
+        var pending = agent;
+        errdefer pending.deinit();
+
+        if (self.agents.contains(pending.id)) return error.AgentExists;
+
         const owned = try self.allocator.create(Agent.Agent);
         errdefer self.allocator.destroy(owned);
 
-        owned.* = agent;
+        owned.* = pending;
+        // put 失败时 owned 还没进 map，记录要由它释放（先于 destroy 执行）。
         errdefer owned.deinit();
-        try self.agents.put(self.allocator, agent.id, owned);
+        // 记录已交给 owned，把 pending 变成空壳，避免 errdefer 二次释放。
+        pending = .{ .id = pending.id };
+        try self.agents.put(self.allocator, owned.id, owned);
     }
 
-    /// Runs one turn: the Agent's loop appends records, then the new slice is persisted.
-    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8) Error!Agent.StopReason {
+    /// 只读访问已注册的 Agent，给上层（CLI 打印、ACP 通知）看记录用。
+    pub fn getAgent(self: *Scheduler, agent_id: u64) ?*const Agent.Agent {
+        return self.agents.get(agent_id);
+    }
+
+    /// 从磁盘历史恢复 Agent 并注册；已注册则直接返回（幂等）。
+    /// CLI 启动用这个：没有历史就是新会话。
+    pub fn restore(self: *Scheduler, agent_id: u64) Error!void {
+        if (self.agents.contains(agent_id)) return;
+        const records = try self.storage.loadHistory(agent_id, self.allocator);
+        try self.register(Agent.Agent.restore(self.allocator, agent_id, records));
+    }
+
+    /// 只恢复「确实存在历史」的 Agent；没有历史返回 `SessionNotFound`。
+    /// ACP 的 session/load 用这个：加载一个不存在的会话必须报错，
+    /// 不能静默变成新建，更不能为客户端指定的任意 id 创建历史文件。
+    pub fn restoreExisting(self: *Scheduler, agent_id: u64) Error!void {
+        if (self.agents.contains(agent_id)) return;
+        if (!try self.storage.hasHistory(agent_id)) return error.SessionNotFound;
+        try self.restore(agent_id);
+    }
+
+    /// 新建一个空 Agent 并注册，返回它的 id。
+    /// 跳过已注册或已有历史文件的 id，避免新会话与旧历史共用编号。
+    pub fn create(self: *Scheduler) Error!u64 {
+        var agent_id = self.next_agent_id;
+        while (true) {
+            const taken = self.agents.contains(agent_id) or try self.storage.hasHistory(agent_id);
+            if (!taken) {
+                try self.register(Agent.Agent{ .id = agent_id, .allocator = self.allocator });
+                self.next_agent_id = if (agent_id == std.math.maxInt(u64)) agent_id else agent_id + 1;
+                return agent_id;
+            }
+            // 从 1 到 maxInt 都占满了才放弃；maxInt 本身也可以是合法 id。
+            if (agent_id == std.math.maxInt(u64)) return error.IdSpaceExhausted;
+            agent_id += 1;
+        }
+    }
+
+    pub const Turn = struct {
+        reason: Agent.StopReason,
+        /// 本 turn 新追加的记录（`Agent.records` 的后缀），调用方只读。
+        added: []const Agent.Record,
+    };
+
+    /// 跑一个 turn：Agent 的循环往 records 里追加，然后把新增部分落盘。
+    /// 返回新增的记录，避免调用方自己记 start 下标再去翻 Agent 内部。
+    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8) Error!Turn {
         const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
         const history_start = agent.records.items.len;
         const reason = agent.run(self.model, self.tools, input, self.max_iters);
@@ -51,6 +113,35 @@ pub const Scheduler = struct {
             agent.rollbackTo(history_start);
             return err;
         };
-        return reason;
+        return .{ .reason = reason, .added = agent.records.items[history_start..] };
     }
 };
+
+// ---- 测试 ----
+
+fn unusedRequest(context: *anyopaque, allocator: std.mem.Allocator, request: Model.Request) Model.CallError!Model.Response {
+    _ = context;
+    _ = allocator;
+    _ = request;
+    return error.Failed;
+}
+
+test "create：跳过已注册和已有历史的 id" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+
+    // agent 1 已有历史文件，agent 2 已被注册，所以新会话从 3 开始。
+    const records = [_]Agent.Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+    };
+    try storage.appendTurn(1, &records);
+
+    const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
+    var scheduler = Scheduler.init(std.testing.allocator, &storage, &model, &.{}, 1);
+    defer scheduler.deinit();
+    try scheduler.register(Agent.Agent{ .id = 2, .allocator = std.testing.allocator });
+
+    try std.testing.expectEqual(@as(u64, 3), try scheduler.create());
+    try std.testing.expectEqual(@as(u64, 4), try scheduler.create());
+}

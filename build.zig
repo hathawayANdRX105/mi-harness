@@ -17,7 +17,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_exe.step);
 
     const test_module = b.createModule(.{
-        .root_source_file = b.path("src/test_root.zig"),
+        .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     });

@@ -116,6 +116,19 @@ pub const Storage = struct {
         for (records) |record| Agent.deinitPart(allocator, record.part);
         allocator.free(records);
     }
+
+    /// 该 agent 是否已有落盘历史。用来给新会话挑一个没被占用的 id，
+    /// 否则新会话的 turn_id 会和旧历史撞上（appendTurn 返回 HistoryConflict）。
+    pub fn hasHistory(self: *Storage, agent_id: u64) Error!bool {
+        const filename = try std.fmt.allocPrint(self.allocator, "agent-{d}.jsonl", .{agent_id});
+        defer self.allocator.free(filename);
+        const file = self.dir.openFile(self.io, filename, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return error.OpenFailed,
+        };
+        file.close(self.io);
+        return true;
+    }
 };
 
 fn parseRecord(allocator: std.mem.Allocator, line: []const u8) std.json.ParseError(std.json.Scanner)!Agent.Record {
@@ -183,4 +196,20 @@ test "loadHistory：重复 id 返回 InvalidHistory" {
     const line = "{\"id\":1,\"parent_id\":null,\"turn_id\":1,\"part\":{\"input\":\"a\"}}\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "agent-3.jsonl", .data = line ++ line });
     try std.testing.expectError(error.InvalidHistory, storage.loadHistory(3, std.testing.allocator));
+}
+
+test "hasHistory：只有落盘过才为 true" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+
+    try std.testing.expect(!try storage.hasHistory(1));
+
+    const records = [_]Agent.Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+    };
+    try storage.appendTurn(1, &records);
+
+    try std.testing.expect(try storage.hasHistory(1));
+    try std.testing.expect(!try storage.hasHistory(2));
 }
