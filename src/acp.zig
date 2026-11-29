@@ -3,16 +3,25 @@
 //! 支持 initialize / session/new / session/load / session/prompt / session/cancel。
 //! stdout 只允许出现协议帧；所有日志/诊断必须走 stderr。
 //!
-//! 当前限制（都是有意为之，不是待修 bug）：
-//! - 单线程同步处理：一个 turn 跑完才读下一行，所以 session/cancel 无法中断在途请求。
-//! - 文本与思维链已实时转发（每帧 flush）；工具调用不重建客户端 UI。
+//! 并发模型：
+//! - 主线程读 stdin、分发请求；session/prompt 把 turn 交给 worker 线程，
+//!   主线程不干等，继续读下一行（所以 cancel 读得进来）。
+//! - 全局同时只允许一个在途 turn：调度层（Scheduler 与 OpenAiModel 的请求级
+//!   arena）是单线程契约，跨 session 并行 turn 会踩坏共享状态。
+//!   「一个 session 一个 turn」由这一条全局限制自然覆盖。
+//! - 主线程与 worker 共用同一个 stdout writer，所有帧写入由 write_mutex 串行化。
+//! - cancel 是一个原子标志：模型层在 SSE 分片之间、Agent 在迭代/工具边界检查。
+//!
+//! 当前限制（有意为之，不是待修 bug）：
+//! - 客户端断开（EOF）时，在途 turn 跑完才退出，不强制中断。
 //! - session/load 只回放文本记录。
-//! - 不支持批量请求（ACP 不需要）；数组请求按单个无效请求处理。
+//! - 不支持批量请求（ACP 不需要）。
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Agent = @import("agent.zig");
 const Model = @import("model.zig").Model;
+const Tool = @import("tool/root.zig").Tool;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 const Storage = @import("storage/storage.zig").Storage;
 
@@ -32,21 +41,173 @@ const Method = enum {
     @"session/cancel",
 };
 
+/// stdout 的帧输出句柄：主线程和 worker 线程共用一个 writer，所有写都串行化。
+/// `writer` 的缓冲在 run() 栈上，joinAll 之后才失效，worker 不能跨 turn 持有。
+const Out = struct {
+    writer: *std.Io.Writer,
+    mutex: *std.Io.Mutex,
+    io: std.Io,
+
+    fn lock(self: Out) void {
+        self.mutex.lockUncancelable(self.io);
+    }
+
+    fn unlock(self: Out) void {
+        self.mutex.unlock(self.io);
+    }
+
+    fn flush(self: Out) !void {
+        self.lock();
+        defer self.unlock();
+        try self.writer.flush();
+    }
+};
+
+/// 从请求行里解析出来的、跨线程存活的 id 副本。
+/// Worker 线程响应时用它重建 Value；none 表示请求没有 id。
+const RequestId = union(enum) {
+    none,
+    string: []u8,
+    integer: i64,
+    float: f64,
+
+    fn from(allocator: std.mem.Allocator, value: ?Value) !RequestId {
+        return switch (value orelse return .none) {
+            .string => |s| .{ .string = try allocator.dupe(u8, s) },
+            .integer => |n| .{ .integer = n },
+            .float => |n| .{ .float = n },
+            else => .none,
+        };
+    }
+
+    fn toValue(self: RequestId, a: std.mem.Allocator) !Value {
+        return switch (self) {
+            .none => .null,
+            .string => |s| .{ .string = try a.dupe(u8, s) },
+            .integer => |n| .{ .integer = n },
+            .float => |n| .{ .float = n },
+        };
+    }
+
+    fn deinit(self: RequestId, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .string => |s| allocator.free(s),
+            else => {},
+        }
+    }
+};
+
+/// 把一个 turn 的上行事件实时转成 session/update 帧：
+/// 模型增量 -> agent_message_chunk / agent_thought_chunk，
+/// 工具调用 -> tool_call / tool_call_update。
+/// 每帧都 flush：stdout 有缓冲，不 flush 客户端就看不到「实时」。
+/// 写失败只忽略——stdout 坏了在下一帧或收尾 flush 时自然会暴露。
+const SessionObserver = struct {
+    out: Out,
+    a: std.mem.Allocator,
+    session_id: []const u8,
+
+    fn onDelta(context: *anyopaque, delta: Model.Delta) void {
+        const self: *SessionObserver = @ptrCast(@alignCast(context));
+        const kind: []const u8 = switch (delta) {
+            .text => "agent_message_chunk",
+            .reasoning => "agent_thought_chunk",
+        };
+        const text: []const u8 = switch (delta) {
+            .text => |t| t,
+            .reasoning => |r| r,
+        };
+        sendContentUpdate(self.out, self.a, self.session_id, kind, text) catch return;
+        self.out.flush() catch return;
+    }
+
+    fn onToolEvent(context: *anyopaque, event: Agent.ToolEvent) void {
+        const self: *SessionObserver = @ptrCast(@alignCast(context));
+        switch (event) {
+            .call => |call| self.toolCall(call) catch return,
+            .result => |result| self.toolResult(result) catch return,
+        }
+        self.out.flush() catch return;
+    }
+
+    fn toolCall(self: *SessionObserver, call: Tool.Call) !void {
+        var update: Json.ObjectMap = .{};
+        try update.put(self.a, "sessionUpdate", .{ .string = "tool_call" });
+        try update.put(self.a, "toolCallId", .{ .string = call.id });
+        const title = try std.fmt.allocPrint(self.a, "{s} {s}", .{ call.name, previewArg(call.arguments) });
+        try update.put(self.a, "title", .{ .string = title });
+        try update.put(self.a, "kind", .{ .string = toolKind(call.name) });
+        try update.put(self.a, "status", .{ .string = "in_progress" });
+        try update.put(self.a, "rawInput", .{ .string = call.arguments });
+        try sendUpdate(self.out, self.a, self.session_id, update);
+    }
+
+    fn toolResult(self: *SessionObserver, result: Tool.Result) !void {
+        var content: Json.ObjectMap = .{};
+        try content.put(self.a, "type", .{ .string = "content" });
+        var text_block: Json.ObjectMap = .{};
+        try text_block.put(self.a, "type", .{ .string = "text" });
+        try text_block.put(self.a, "text", .{ .string = result.output });
+        try content.put(self.a, "content", .{ .object = text_block });
+
+        var contents: Json.Array = .init(self.a);
+        try contents.append(.{ .object = content });
+
+        var update: Json.ObjectMap = .{};
+        try update.put(self.a, "sessionUpdate", .{ .string = "tool_call_update" });
+        try update.put(self.a, "toolCallId", .{ .string = result.call_id });
+        try update.put(self.a, "status", .{ .string = if (result.failed) "failed" else "completed" });
+        try update.put(self.a, "content", .{ .array = contents });
+        try sendUpdate(self.out, self.a, self.session_id, update);
+    }
+};
+
+/// 一个正在运行的 turn。
+/// worker 线程跑循环，主线程通过 `cancel` 通知取消、通过 `done` 观察完成。
+/// session_id / text / request_id 是跨线程存活副本，由 deinit 释放。
+const RunningTurn = struct {
+    server: *Server,
+    scheduler: *Scheduler,
+    agent_id: u64,
+    cancel: std.atomic.Value(bool) = .{ .raw = false },
+    done: std.atomic.Value(bool) = .{ .raw = false },
+    thread: std.Thread = undefined,
+    request_id: RequestId,
+    session_id: []u8,
+    text: []u8,
+    out: Out,
+
+    fn deinit(self: *RunningTurn, allocator: std.mem.Allocator) void {
+        self.request_id.deinit(allocator);
+        allocator.free(self.session_id);
+        allocator.free(self.text);
+    }
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     scheduler: ?*Scheduler = null,
     /// ACP 的 sessionId → Scheduler 的 agent id。key 由本结构持有。
     sessions: std.StringHashMapUnmanaged(u64) = .empty,
+    /// 正在运行的 turn：agent_id -> 运行态。
+    /// 主线程读写 map；worker 线程只读自己的 cancel 标志。
+    running: std.AutoHashMapUnmanaged(u64, *RunningTurn) = .empty,
+    /// stdout 帧的互斥锁：主线程与 worker 共用同一个 writer。
+    write_mutex: std.Io.Mutex = .init,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler) Server {
         return .{ .allocator = allocator, .io = io, .scheduler = scheduler };
     }
 
     pub fn deinit(self: *Server) void {
+        // worker 可能还没跑完；join 一遍再释放，避免悬挂指针。
+        self.joinAll();
         var it = self.sessions.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.sessions.deinit(self.allocator);
+        std.debug.assert(self.running.count() == 0);
+        self.running.deinit(self.allocator);
     }
 
     /// 从 stdin 逐行读 JSON-RPC，向 stdout 写响应/通知。
@@ -73,40 +234,80 @@ pub const Server = struct {
             };
 
             if (line.written().len != 0) {
-                self.handleLine(line.written(), &writer.interface) catch |err| {
+                const out = Out{ .writer = &writer.interface, .mutex = &self.write_mutex, .io = self.io };
+                self.handleLine(line.written(), out) catch |err| {
                     std.debug.print("acp: {s}\n", .{@errorName(err)});
                 };
-                try writer.interface.flush();
+                self.reap();
+                try out.flush();
             }
 
             // EOF：最后一行没有换行符时也会走到这里，处理完就退出。
             if (framed == null) break;
             reader.interface.toss(1); // 丢掉分隔符 '\n'
         }
+        // 客户端断开：等所有在途 turn 收尾，再让 writer 失效。
+        self.joinAll();
         try writer.interface.flush();
     }
 
-    fn handleLine(self: *Server, line: []const u8, writer: *std.Io.Writer) !void {
+    /// 回收已经跑完的 turn：join 线程并释放资源。
+    /// 只在主线程调用；worker 只把自己的 done 置位。
+    fn reap(self: *Server) void {
+        var finished: std.ArrayList(u64) = .empty;
+        defer finished.deinit(self.allocator);
+
+        var it = self.running.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.done.load(.acquire)) {
+                finished.append(self.allocator, entry.key_ptr.*) catch continue;
+            }
+        }
+
+        for (finished.items) |agent_id| {
+            if (self.running.fetchRemove(agent_id)) |removed| {
+                removed.value.thread.join();
+                removed.value.deinit(self.allocator);
+                self.allocator.destroy(removed.value);
+            }
+        }
+    }
+
+    /// 等所有在途 turn 跑完。EOF / deinit 时调用：writer 栈上缓冲即将失效。
+    /// 注意不能在这里直接 join：join 会 munmap 线程栈，reap 再 join 同一个
+    /// turn 就是读已释放的内存。这里只等 done 标志，统一由 reap join。
+    fn joinAll(self: *Server) void {
+        while (self.running.count() > 0) {
+            var it = self.running.iterator();
+            const turn = it.next().?.value_ptr.*;
+            while (!turn.done.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+            self.reap();
+        }
+    }
+
+    fn handleLine(self: *Server, line: []const u8, out: Out) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
 
         const root = Json.parseFromSliceLeaky(Value, a, line, .{}) catch {
-            try sendError(writer, a, null, -32700, "parse error");
+            try sendError(out, a, null, -32700, "parse error");
             return;
         };
         if (root != .object) {
-            try sendError(writer, a, null, -32600, "invalid request: expected an object");
+            try sendError(out, a, null, -32600, "invalid request: expected an object");
             return;
         }
 
         const id: ?Value = root.object.get("id");
         const method_value = root.object.get("method") orelse {
-            try sendError(writer, a, id, -32600, "invalid request: missing method");
+            try sendError(out, a, id, -32600, "invalid request: missing method");
             return;
         };
         if (method_value != .string) {
-            try sendError(writer, a, id, -32600, "invalid request: method must be a string");
+            try sendError(out, a, id, -32600, "invalid request: method must be a string");
             return;
         }
 
@@ -114,43 +315,43 @@ pub const Server = struct {
         if (id) |value| switch (value) {
             .string, .integer, .float, .null => {},
             else => {
-                try sendError(writer, a, null, -32600, "invalid request: id must be string, number or null");
+                try sendError(out, a, null, -32600, "invalid request: id must be string, number or null");
                 return;
             },
         };
 
         const version = root.object.get("jsonrpc") orelse {
-            try sendError(writer, a, id, -32600, "invalid request: missing jsonrpc");
+            try sendError(out, a, id, -32600, "invalid request: missing jsonrpc");
             return;
         };
         if (version != .string or !std.mem.eql(u8, version.string, "2.0")) {
-            try sendError(writer, a, id, -32600, "invalid request: jsonrpc must be \"2.0\"");
+            try sendError(out, a, id, -32600, "invalid request: jsonrpc must be \"2.0\"");
             return;
         }
 
         const params: Value = root.object.get("params") orelse .null;
         const method = std.meta.stringToEnum(Method, method_value.string) orelse {
-            if (id != null) try sendError(writer, a, id, -32601, "method not found");
+            if (id != null) try sendError(out, a, id, -32601, "method not found");
             return;
         };
 
         // session/cancel 本身就是通知；其余方法要响应，所以必须带 id。
         // 缺 id 时既不执行也不回复——通知不能产生响应帧，静默执行更糟。
         if (method != .@"session/cancel" and id == null) {
-            if (!builtin.is_test) std.debug.print("acp: 忽略缺少 id 的 {s}\n", .{method_value.string});
+            std.debug.print("acp: 忽略缺少 id 的 {s}\n", .{method_value.string});
             return;
         }
 
         switch (method) {
-            .initialize => try handleInitialize(writer, a, id.?),
-            .@"session/new" => try self.handleSessionNew(writer, a, id.?, params),
-            .@"session/load" => try self.handleSessionLoad(writer, a, id.?, params),
-            .@"session/prompt" => try self.handleSessionPrompt(writer, a, id.?, params),
-            .@"session/cancel" => try self.handleSessionCancel(writer, a, id, params),
+            .initialize => try handleInitialize(out, a, id.?),
+            .@"session/new" => try self.handleSessionNew(out, a, id.?, params),
+            .@"session/load" => try self.handleSessionLoad(out, a, id.?, params),
+            .@"session/prompt" => try self.handleSessionPrompt(out, a, id.?, params),
+            .@"session/cancel" => try self.handleSessionCancel(out, a, id, params),
         }
     }
 
-    fn handleInitialize(writer: *std.Io.Writer, a: std.mem.Allocator, id: Value) !void {
+    fn handleInitialize(out: Out, a: std.mem.Allocator, id: Value) !void {
         var prompt_caps: Json.ObjectMap = .{};
         try prompt_caps.put(a, "image", .{ .bool = false });
         try prompt_caps.put(a, "audio", .{ .bool = false });
@@ -169,176 +370,274 @@ pub const Server = struct {
         try result.put(a, "agentCapabilities", .{ .object = caps });
         try result.put(a, "agentInfo", .{ .object = info });
 
-        try sendResult(writer, a, id, .{ .object = result });
+        try sendResult(out, a, id, .{ .object = result });
     }
 
-    fn handleSessionNew(self: *Server, writer: *std.Io.Writer, a: std.mem.Allocator, id: Value, params: Value) !void {
+    fn handleSessionNew(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
         const cwd = stringParam(params, "cwd") orelse {
-            try sendError(writer, a, id, -32602, "session/new: cwd is required");
+            try sendError(out, a, id, -32602, "session/new: cwd is required");
             return;
         };
         if (!std.fs.path.isAbsolute(cwd)) {
-            try sendError(writer, a, id, -32602, "session/new: cwd must be absolute");
+            try sendError(out, a, id, -32602, "session/new: cwd must be absolute");
             return;
         }
         const scheduler = self.scheduler orelse {
-            try sendError(writer, a, id, -32603, "scheduler not configured");
+            try sendError(out, a, id, -32603, "scheduler not configured");
             return;
         };
 
         // 新会话的 id 由调度层分配：跳过已占用的编号，避免和旧历史冲突。
-        const agent_id = scheduler.create() catch |err| return fail(writer, a, id, err);
+        const agent_id = scheduler.create() catch |err| return fail(out, a, id, err);
+        // cwd 是工具的执行环境，客户端每次请求都会给，不落盘。
+        scheduler.setCwd(agent_id, cwd) catch |err| return fail(out, a, id, err);
         const session_id = std.fmt.allocPrint(self.allocator, "{d}", .{agent_id}) catch {
-            try sendError(writer, a, id, -32603, "out of memory");
+            try sendError(out, a, id, -32603, "out of memory");
             return;
         };
 
         // 只有 put 失败才由这里释放；成功后 key 归 map 所有，由 deinit 统一释放。
         self.sessions.put(self.allocator, session_id, agent_id) catch {
             self.allocator.free(session_id);
-            try sendError(writer, a, id, -32603, "out of memory");
+            try sendError(out, a, id, -32603, "out of memory");
             return;
         };
 
         var result: Json.ObjectMap = .{};
         try result.put(a, "sessionId", .{ .string = session_id });
-        try sendResult(writer, a, id, .{ .object = result });
+        try sendResult(out, a, id, .{ .object = result });
     }
 
-    fn handleSessionLoad(self: *Server, writer: *std.Io.Writer, a: std.mem.Allocator, id: Value, params: Value) !void {
+    fn handleSessionLoad(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
         const session_id = stringParam(params, "sessionId") orelse {
-            try sendError(writer, a, id, -32602, "session/load: sessionId is required");
+            try sendError(out, a, id, -32602, "session/load: sessionId is required");
             return;
         };
+        const cwd = stringParam(params, "cwd") orelse {
+            try sendError(out, a, id, -32602, "session/load: cwd is required");
+            return;
+        };
+        if (!std.fs.path.isAbsolute(cwd)) {
+            try sendError(out, a, id, -32602, "session/load: cwd must be absolute");
+            return;
+        }
         const scheduler = self.scheduler orelse {
-            try sendError(writer, a, id, -32603, "scheduler not configured");
+            try sendError(out, a, id, -32603, "scheduler not configured");
             return;
         };
 
         // 已经在本进程里加载过：客户端本来就有这份历史，不用再回放。
-        if (self.sessions.get(session_id) == null) {
-            const agent_id = std.fmt.parseInt(u64, session_id, 10) catch {
-                try sendError(writer, a, id, -32602, "session/load: unknown sessionId");
+        const agent_id = blk: {
+            if (self.sessions.get(session_id)) |existing| break :blk existing;
+
+            const parsed_id = std.fmt.parseInt(u64, session_id, 10) catch {
+                try sendError(out, a, id, -32602, "session/load: unknown sessionId");
                 return;
             };
             // 必须真的存在历史；否则「加载」会静默变成新建，还会为客户端指定的
             // 任意 id 创建历史文件。
-            scheduler.restoreExisting(agent_id) catch |err| switch (err) {
+            scheduler.restoreExisting(parsed_id) catch |err| switch (err) {
                 error.SessionNotFound => {
-                    try sendError(writer, a, id, -32602, "session/load: unknown sessionId");
+                    try sendError(out, a, id, -32602, "session/load: unknown sessionId");
                     return;
                 },
-                else => return fail(writer, a, id, err),
+                else => return fail(out, a, id, err),
             };
 
             const key = self.allocator.dupe(u8, session_id) catch {
-                try sendError(writer, a, id, -32603, "out of memory");
+                try sendError(out, a, id, -32603, "out of memory");
                 return;
             };
-            self.sessions.put(self.allocator, key, agent_id) catch {
+            self.sessions.put(self.allocator, key, parsed_id) catch {
                 self.allocator.free(key);
-                try sendError(writer, a, id, -32603, "out of memory");
+                try sendError(out, a, id, -32603, "out of memory");
                 return;
             };
 
             // ACP 要求 load 把历史回放给客户端；否则客户端显示空对话，
             // 而模型却带着全部上下文，两边永久不一致。
-            if (scheduler.getAgent(agent_id)) |agent| {
-                try replayHistory(writer, a, session_id, agent.records.items);
+            if (scheduler.getAgent(parsed_id)) |agent| {
+                try replayHistory(out, a, session_id, agent.records.items);
             }
-        }
+            break :blk parsed_id;
+        };
 
-        try sendResult(writer, a, id, .{ .object = .{} });
+        // 无论本进程是否首次加载，都按本次请求的 cwd 重设工具执行环境
+        // （setCwd 本身支持替换旧值）；否则已加载会话传新 cwd 会被静默丢弃。
+        scheduler.setCwd(agent_id, cwd) catch |err| return fail(out, a, id, err);
+
+        try sendResult(out, a, id, .{ .object = .{} });
     }
 
-    /// 把模型增量实时转成 session/update 帧的 sink。
-    /// 每帧都 flush：stdout 有缓冲，不 flush 客户端就看不到「实时」。
-    /// 写失败只忽略——stdout 坏了在下一帧或收尾 flush 时自然会暴露。
-    const UpdateSink = struct {
-        writer: *std.Io.Writer,
-        a: std.mem.Allocator,
-        session_id: []const u8,
+    /// 从请求里提取并复制跨线程存活的数据：request_id / session_id / text。
+    /// 放在 turn 创建之前：失败时各退各的，不会留下半初始化的 RunningTurn。
+    fn prepareTurnData(allocator: std.mem.Allocator, id: Value, session_id: []const u8, text: []const u8) !TurnData {
+        var data: TurnData = .{
+            .request_id = try RequestId.from(allocator, id),
+            .session_id = try allocator.dupe(u8, session_id),
+            .text = try allocator.dupe(u8, text),
+        };
+        errdefer data.deinit(allocator);
+        return data;
+    }
 
-        fn onDelta(context: *anyopaque, delta: Model.Delta) void {
-            const self: *UpdateSink = @ptrCast(@alignCast(context));
-            const kind: []const u8 = switch (delta) {
-                .text => "agent_message_chunk",
-                .reasoning => "agent_thought_chunk",
-            };
-            const text: []const u8 = switch (delta) {
-                .text => |t| t,
-                .reasoning => |r| r,
-            };
-            sendUpdate(self.writer, self.a, self.session_id, kind, text) catch return;
-            self.writer.flush() catch return;
+    const TurnData = struct {
+        request_id: RequestId,
+        session_id: []u8,
+        text: []u8,
+
+        fn deinit(self: *TurnData, allocator: std.mem.Allocator) void {
+            self.request_id.deinit(allocator);
+            allocator.free(self.session_id);
+            allocator.free(self.text);
         }
     };
 
-    fn handleSessionPrompt(self: *Server, writer: *std.Io.Writer, a: std.mem.Allocator, id: Value, params: Value) !void {
+    fn handleSessionPrompt(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
         const session_id = stringParam(params, "sessionId") orelse {
-            try sendError(writer, a, id, -32602, "session/prompt: sessionId is required");
+            try sendError(out, a, id, -32602, "session/prompt: sessionId is required");
             return;
         };
         const scheduler = self.scheduler orelse {
-            try sendError(writer, a, id, -32603, "scheduler not configured");
+            try sendError(out, a, id, -32603, "scheduler not configured");
             return;
         };
         const agent_id = self.sessions.get(session_id) orelse {
-            try sendError(writer, a, id, -32602, "session/prompt: unknown sessionId");
+            try sendError(out, a, id, -32602, "session/prompt: unknown sessionId");
             return;
         };
 
         const text = extractPrompt(a, params) catch |err| switch (err) {
-            error.MissingPrompt => return sendError(writer, a, id, -32602, "session/prompt: prompt is required"),
-            error.InvalidPrompt => return sendError(writer, a, id, -32602, "session/prompt: prompt must be an array"),
-            error.EmptyPrompt => return sendError(writer, a, id, -32602, "session/prompt: prompt contains no text"),
-            else => return fail(writer, a, id, err),
+            error.MissingPrompt => return sendError(out, a, id, -32602, "session/prompt: prompt is required"),
+            error.InvalidPrompt => return sendError(out, a, id, -32602, "session/prompt: prompt must be an array"),
+            error.EmptyPrompt => return sendError(out, a, id, -32602, "session/prompt: prompt contains no text"),
+            else => return fail(out, a, id, err),
         };
 
-        // 模型增量实时转成 session/update 帧；每帧 flush，客户端才能看到「实时」。
-        var sink_ctx = UpdateSink{ .writer = writer, .a = a, .session_id = session_id };
-        const turn = scheduler.runTurn(agent_id, text, .{ .context = &sink_ctx, .onDelta = UpdateSink.onDelta }) catch |err| return fail(writer, a, id, err);
-        // 文本与思维链已由 sink 实时发过，不再重发；工具调用暂不重建 UI。
+        // 同一 session 不允许并行的 turn：历史是单写者模型。
+        // 先回收已完成的 turn，否则僵尸条目会把下一个 prompt 顶掉
+        // （reap 只在 handleLine 返回后跑，而本检查在它之前）。
+        self.reap();
+        if (self.running.count() != 0) {
+            try sendError(out, a, id, -32603, "session/prompt: a turn is already running");
+            return;
+        }
 
-        const stop_reason: []const u8 = switch (turn.reason) {
-            .completed => "end_turn",
-            .cancelled => "cancelled",
-            .max_iters => "max_turn_requests",
-            .failed => |message| failure: {
-                // turn 已经落盘，再用 JSON-RPC 错误会让客户端丢弃它，
-                // 重试就会重复输入；用 ACP 的 refusal 保持两边一致。
-                std.debug.print("acp: turn failed: {s}\n", .{message});
-                break :failure "refusal";
-            },
+        // 跨线程副本：arena 在本函数返回后即释放。
+        // 所有权用标志位控制：spawn 成功前任何失败路径都由 defer 清理，
+        // 成功后交给 reap/joinAll。不能叠用 errdefer——LIFO 顺序下
+        // 两个 errdefer 会在错误路径上重复 deinit（曾导致 double free）。
+        var data = prepareTurnData(self.allocator, id, session_id, text) catch
+            return sendError(out, a, id, -32603, "out of memory");
+        var data_owned = true;
+        defer if (data_owned) data.deinit(self.allocator);
+
+        const turn = self.allocator.create(RunningTurn) catch
+            return sendError(out, a, id, -32603, "out of memory");
+        var turn_owned = true;
+        defer if (turn_owned) {
+            // put 失败时不在 map 里，remove 是 no-op；spawn 失败时把条目摘掉。
+            _ = self.running.remove(agent_id);
+            turn.deinit(self.allocator);
+            self.allocator.destroy(turn);
         };
-        var result: Json.ObjectMap = .{};
-        try result.put(a, "stopReason", .{ .string = stop_reason });
-        try sendResult(writer, a, id, .{ .object = result });
+
+        turn.* = .{
+            .server = self,
+            .agent_id = agent_id,
+            .scheduler = scheduler,
+            .request_id = data.request_id,
+            .session_id = data.session_id,
+            .text = data.text,
+            .out = out,
+        };
+        // 三个堆字段已被 turn 接管：之后的失败路径只由 turn_owned 的 defer 清理。
+        data_owned = false;
+
+        self.running.put(self.allocator, agent_id, turn) catch |err| return fail(out, a, id, err);
+        turn.thread = std.Thread.spawn(.{}, turnWorker, .{turn}) catch
+            return sendError(out, a, id, -32603, "thread spawn failed");
+        turn_owned = false;
     }
 
-    fn handleSessionCancel(self: *Server, writer: *std.Io.Writer, a: std.mem.Allocator, id: ?Value, params: Value) !void {
-        _ = self;
-        _ = params;
-        // 同步实现下 turn 跑完才会回到读循环，这里没有在途请求可中断。
-        // 等 turn 挪到 worker 线程后，改成置位取消标志并等它收尾。
-        if (!builtin.is_test) std.debug.print("acp: session/cancel 被忽略（同步实现无法中断在途请求）\n", .{});
-        if (id) |value| try sendResult(writer, a, value, .{ .object = .{} });
+    fn handleSessionCancel(self: *Server, out: Out, a: std.mem.Allocator, id: ?Value, params: Value) !void {
+        const session_id = stringParam(params, "sessionId") orelse {
+            try sendError(out, a, id, -32602, "session/cancel: sessionId is required");
+            return;
+        };
+        const agent_id = self.sessions.get(session_id) orelse {
+            try sendError(out, a, id, -32602, "session/cancel: unknown sessionId");
+            return;
+        };
+        // 置位即可：worker 在下一个 SSE 分片 / 工具边界看见并收尾。
+        if (self.running.get(agent_id)) |turn| {
+            turn.cancel.store(true, .release);
+        }
+        if (id) |value| try sendResult(out, a, value, .{ .object = .{} });
     }
 };
 
+/// worker 线程：跑一个 turn，把停止原因作为响应发回客户端。
+/// turn 期间的所有 stdout 输出（observer 的帧 + 结果帧）都由它发出；
+/// 与主线程的帧输出通过 Server.write_mutex 串行化。
+fn turnWorker(turn: *RunningTurn) void {
+    const self = turn.server;
+
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var observer = SessionObserver{ .out = turn.out, .a = a, .session_id = turn.session_id };
+    const run_result = turn.scheduler.runTurn(turn.agent_id, turn.text, .{
+        .model = .{ .context = &observer, .onDelta = SessionObserver.onDelta },
+        .tool = .{ .context = &observer, .onEvent = SessionObserver.onToolEvent },
+    }, .{ .cancel = &turn.cancel });
+
+    // 收尾顺序：先发结果帧，再标记完成（主线程 reap 时 join 并释放）。
+    defer turn.done.store(true, .release);
+
+    const request_value = turn.request_id.toValue(a) catch .null;
+
+    const stop_reason: []const u8 = if (run_result) |t| switch (t.reason) {
+        .completed => "end_turn",
+        .cancelled => "cancelled",
+        .max_iters => "max_turn_requests",
+        .failed => |message| failure: {
+            // turn 已经落盘，再用 JSON-RPC 错误会让客户端丢弃它，
+            // 重试就会重复输入；用 ACP 的 refusal 保持两边一致。
+            std.debug.print("acp: turn failed: {s}\n", .{message});
+            break :failure "refusal";
+        },
+    } else |err| blk: {
+        // 两种失败在协议上故意不同：.failed 是「turn 跑完并落盘了，但结果
+        // 是失败」→ refusal，历史保留；runTurn 抛 error 是「turn 没跑完
+        // （或没落盘）」→ JSON-RPC error，客户端可重试。
+        // 取消比错误优先：客户端要的就是 cancelled。
+        if (turn.cancel.load(.acquire)) break :blk "cancelled";
+        fail(turn.out, a, request_value, err) catch {};
+        return;
+    };
+
+    var result: Json.ObjectMap = .{};
+    result.put(a, "stopReason", .{ .string = stop_reason }) catch return;
+    sendResult(turn.out, a, request_value, .{ .object = result }) catch {};
+    turn.out.flush() catch {};
+}
+
 /// 历史回放：目前只重建文本（输入 / 回答 / 思维链），工具调用不重建 UI。
-fn replayHistory(writer: *std.Io.Writer, a: std.mem.Allocator, session_id: []const u8, records: []const Agent.Record) !void {
+fn replayHistory(out: Out, a: std.mem.Allocator, session_id: []const u8, records: []const Agent.Record) !void {
     for (records) |record| {
         switch (record.part) {
-            .input => |text| try sendUpdate(writer, a, session_id, "user_message_chunk", text),
-            .reasoning => |text| try sendUpdate(writer, a, session_id, "agent_thought_chunk", text),
-            .assistant => |text| try sendUpdate(writer, a, session_id, "agent_message_chunk", text),
+            .input => |text| try sendContentUpdate(out, a, session_id, "user_message_chunk", text),
+            .reasoning => |text| try sendContentUpdate(out, a, session_id, "agent_thought_chunk", text),
+            .assistant => |text| try sendContentUpdate(out, a, session_id, "agent_message_chunk", text),
             .tool_call, .tool_result, .turn_end => {},
         }
     }
 }
 
-fn sendUpdate(writer: *std.Io.Writer, a: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) !void {
+/// 文本/思维链增量：内容块形式的 update。
+fn sendContentUpdate(out: Out, a: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) !void {
     var content: Json.ObjectMap = .{};
     try content.put(a, "type", .{ .string = "text" });
     try content.put(a, "text", .{ .string = text });
@@ -347,6 +646,11 @@ fn sendUpdate(writer: *std.Io.Writer, a: std.mem.Allocator, session_id: []const 
     try update.put(a, "sessionUpdate", .{ .string = kind });
     try update.put(a, "content", .{ .object = content });
 
+    try sendUpdate(out, a, session_id, update);
+}
+
+/// 任意 session/update 负载（工具事件等）。
+fn sendUpdate(out: Out, a: std.mem.Allocator, session_id: []const u8, update: Json.ObjectMap) !void {
     var params: Json.ObjectMap = .{};
     try params.put(a, "sessionId", .{ .string = session_id });
     try params.put(a, "update", .{ .object = update });
@@ -356,19 +660,40 @@ fn sendUpdate(writer: *std.Io.Writer, a: std.mem.Allocator, session_id: []const 
     try obj.put(a, "method", .{ .string = "session/update" });
     try obj.put(a, "params", .{ .object = params });
 
-    try writeFrame(writer, a, obj);
+    try writeFrame(out, a, obj);
 }
 
-fn sendResult(writer: *std.Io.Writer, a: std.mem.Allocator, id: Value, result: Value) !void {
+/// 工具名 -> ACP 的 ToolKind（客户端据此选图标/展示方式）。
+fn toolKind(name: []const u8) []const u8 {
+    const known = .{
+        .{ "read", "read" },
+        .{ "grep", "search" },
+        .{ "write", "edit" },
+        .{ "bash", "execute" },
+    };
+    inline for (known) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return "other";
+}
+
+/// tool_call 的 title 里塞一版短参数，长参数截断，避免整帧过长。
+const title_preview_bytes: usize = 120;
+
+fn previewArg(arguments: []const u8) []const u8 {
+    return arguments[0..@min(arguments.len, title_preview_bytes)];
+}
+
+fn sendResult(out: Out, a: std.mem.Allocator, id: Value, result: Value) !void {
     var obj: Json.ObjectMap = .{};
     try obj.put(a, "jsonrpc", .{ .string = "2.0" });
     try obj.put(a, "id", id);
     try obj.put(a, "result", result);
 
-    try writeFrame(writer, a, obj);
+    try writeFrame(out, a, obj);
 }
 
-fn sendError(writer: *std.Io.Writer, a: std.mem.Allocator, id: ?Value, code: i64, message: []const u8) !void {
+fn sendError(out: Out, a: std.mem.Allocator, id: ?Value, code: i64, message: []const u8) !void {
     var err_obj: Json.ObjectMap = .{};
     try err_obj.put(a, "code", .{ .integer = code });
     try err_obj.put(a, "message", .{ .string = message });
@@ -378,20 +703,23 @@ fn sendError(writer: *std.Io.Writer, a: std.mem.Allocator, id: ?Value, code: i64
     try obj.put(a, "id", id orelse .null);
     try obj.put(a, "error", .{ .object = err_obj });
 
-    try writeFrame(writer, a, obj);
+    try writeFrame(out, a, obj);
 }
 
 /// 三种帧只有外层字段不同，序列化和换行只写一次。
-fn writeFrame(writer: *std.Io.Writer, a: std.mem.Allocator, obj: Json.ObjectMap) !void {
-    const out = try Json.Stringify.valueAlloc(a, Value{ .object = obj }, .{});
-    try writer.writeAll(out);
-    try writer.writeAll("\n");
+fn writeFrame(out: Out, a: std.mem.Allocator, obj: Json.ObjectMap) !void {
+    out.lock();
+    defer out.unlock();
+
+    const text = try Json.Stringify.valueAlloc(a, Value{ .object = obj }, .{});
+    try out.writer.writeAll(text);
+    try out.writer.writeAll("\n");
 }
 
 /// 内部错误：细节写 stderr，客户端只看到稳定文案。
-fn fail(writer: *std.Io.Writer, a: std.mem.Allocator, id: Value, err: anyerror) !void {
+fn fail(out: Out, a: std.mem.Allocator, id: Value, err: anyerror) !void {
     std.debug.print("acp: {s}\n", .{@errorName(err)});
-    try sendError(writer, a, id, -32603, errorMessage(err));
+    try sendError(out, a, id, -32603, errorMessage(err));
 }
 
 fn errorMessage(err: anyerror) []const u8 {
@@ -442,16 +770,48 @@ fn extractPrompt(allocator: std.mem.Allocator, params: Value) ![]const u8 {
 const FakeModel = struct {
     text: []const u8 = "hi",
     emit_text: ?[]const u8 = null,
+    /// 按顺序返回的响应；用完后回落到 `text`。
+    responses: []const Model.Response = &.{},
+    index: usize = 0,
 
     fn request(context: *anyopaque, allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
         const self: *FakeModel = @ptrCast(@alignCast(context));
         if (value.sink) |sink| {
             if (self.emit_text) |chunk| sink.emit(.{ .text = chunk });
         }
-        const response = Model.Response{ .text = self.text };
+        const response = if (self.index < self.responses.len) blk: {
+            const next = self.responses[self.index];
+            self.index += 1;
+            break :blk next;
+        } else Model.Response{ .text = self.text };
         return response.clone(allocator) catch return error.OutOfMemory;
     }
 };
+
+/// 无状态假工具：把参数原样回显，测试用。
+fn echoInvoke(context: *anyopaque, allocator: std.mem.Allocator, call: Tool.Call, env: Tool.Env) Tool.Error!Tool.Result {
+    _ = context;
+    _ = env;
+    return .{
+        .call_id = try allocator.dupe(u8, call.id),
+        .output = try allocator.dupe(u8, "echoed"),
+        .failed = false,
+    };
+}
+
+const echo_tool: Tool = .{
+    .name = "echo",
+    .description = "Echo back the arguments.",
+    .risk = .read,
+    .parameters = .{
+        .properties = &.{.{ .name = "text", .kind = .string, .description = "Text to echo." }},
+        .required = &.{"text"},
+    },
+    .invoke_fn = echoInvoke,
+};
+
+/// 测试里注册的工具表。
+const test_tools = [_]Tool{echo_tool};
 
 /// 一个完整的 Server + Scheduler + Storage，全部落在临时目录里。
 const Fixture = struct {
@@ -463,11 +823,15 @@ const Fixture = struct {
     server: Server = undefined,
 
     fn init(self: *Fixture) !void {
+        try self.initWith(.{ .emit_text = "hi" }, 2); // 模拟流式：先发一个增量
+    }
+
+    fn initWith(self: *Fixture, fake: FakeModel, max_iters: u32) !void {
         self.tmp = std.testing.tmpDir(.{});
         self.storage = .{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = self.tmp.dir };
-        self.fake = .{ .emit_text = "hi" }; // 模拟流式：先发一个增量
+        self.fake = fake;
         self.model = .{ .context = &self.fake, .request_fn = FakeModel.request };
-        self.scheduler = Scheduler.init(std.testing.allocator, &self.storage, &self.model, &.{}, 2);
+        self.scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &self.storage, &self.model, &test_tools, max_iters);
         self.server = Server.init(std.testing.allocator, std.testing.io, &self.scheduler);
     }
 
@@ -478,10 +842,13 @@ const Fixture = struct {
     }
 
     /// 发一行请求，返回 stdout 里的完整输出。
+    /// prompt 会起 worker 线程，这里等它跑完再返回，保持测试同步语义。
     fn call(self: *Fixture, line: []const u8) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         errdefer out.deinit();
-        try self.server.handleLine(line, &out.writer);
+        const o = Out{ .writer = &out.writer, .mutex = &self.server.write_mutex, .io = self.server.io };
+        try self.server.handleLine(line, o);
+        self.server.joinAll();
         return out.toOwnedSlice();
     }
 };
@@ -659,8 +1026,155 @@ test "session/new 响应写失败时 session key 不会被二次释放" {
     // 固定小缓冲：一写就失败，模拟 stdout 被客户端关掉（EPIPE）。
     var buf: [1]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    f.server.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}", &writer) catch {};
+    const o = Out{ .writer = &writer, .mutex = &f.server.write_mutex, .io = f.server.io };
+    f.server.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}", o) catch {};
 
     // key 仍然归 sessions 所有；deinit 时若再释放一次，testing allocator 会 panic。
     try std.testing.expectEqual(@as(usize, 1), f.server.sessions.count());
+}
+
+test "session/prompt：工具调用实时发 tool_call 与 tool_call_update 帧" {
+    var f: Fixture = undefined;
+    try f.initWith(.{
+        .responses = &.{
+            .{ .text = "", .tool_calls = &.{.{ .id = "call_1", .name = "echo", .arguments = "{\"text\":\"hi\"}" }} },
+            .{ .text = "done" },
+        },
+    }, 3);
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(new_out);
+    const session_id = (try expectJson(new_out, a)).object.get("result").?.object.get("sessionId").?.string;
+
+    const prompt = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"go\"}}]}}}}", .{session_id});
+    const out = try f.call(prompt);
+    defer std.testing.allocator.free(out);
+
+    var kinds: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try expectJson(line, a);
+        if (parsed.object.get("params")) |params| {
+            const update = params.object.get("update").?;
+            try kinds.append(a, update.object.get("sessionUpdate").?.string);
+        }
+    }
+
+    // 顺序：tool_call -> tool_call_update -> assistant chunk -> result
+    var saw_call = false;
+    var saw_update = false;
+    for (kinds.items) |kind| {
+        if (std.mem.eql(u8, kind, "tool_call")) saw_call = true;
+        if (std.mem.eql(u8, kind, "tool_call_update")) {
+            try std.testing.expect(saw_call); // 必须先有 tool_call
+            saw_update = true;
+        }
+    }
+    try std.testing.expect(saw_call);
+    try std.testing.expect(saw_update);
+
+    // 最后一帧是 stopReason end_turn
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"stopReason\":\"end_turn\"") != null);
+}
+
+/// 阻塞型模型替身：第一个请求会一直等 cancel 标志置位，模拟在途的长请求。
+const HangingModel = struct {
+    fn request(context: *anyopaque, allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
+        _ = context;
+        if (value.cancel) |cancel_flag| {
+            var spins: usize = 0;
+            while (!cancel_flag.load(.acquire)) : (spins += 1) {
+                if (spins > 200_000) break; // 保险：cancel 没来就当普通请求处理
+                std.Thread.yield() catch {};
+            }
+            if (cancel_flag.load(.acquire)) return error.Cancelled;
+        }
+        const response = Model.Response{ .text = "no cancel" };
+        return response.clone(allocator) catch return error.OutOfMemory;
+    }
+};
+
+test "session/cancel：在途 turn 以 cancelled 收尾" {
+    var f: Fixture = undefined;
+    try f.initWith(.{ .text = "no cancel" }, 3);
+    // 换成阻塞型模型
+    var hanging = HangingModel{};
+    f.model = .{ .context = &hanging, .request_fn = HangingModel.request };
+    f.scheduler.model = &f.model;
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(new_out);
+    const session_id = (try expectJson(new_out, a)).object.get("result").?.object.get("sessionId").?.string;
+
+    // prompt 起 worker 后立刻 cancel，然后等它收尾。
+    var prompt_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer prompt_out.deinit();
+    const o = Out{ .writer = &prompt_out.writer, .mutex = &f.server.write_mutex, .io = f.server.io };
+    const prompt = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"go\"}}]}}}}", .{session_id});
+    try f.server.handleLine(prompt, o);
+
+    const cancel = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/cancel\",\"params\":{{\"sessionId\":\"{s}\"}}}}", .{session_id});
+    var cancel_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer cancel_out.deinit();
+    const o2 = Out{ .writer = &cancel_out.writer, .mutex = &f.server.write_mutex, .io = f.server.io };
+    try f.server.handleLine(cancel, o2);
+
+    // cancel 响应立即返回
+    const cancel_text = cancel_out.written();
+    try std.testing.expect(std.mem.indexOf(u8, cancel_text, "\"id\":3") != null);
+
+    f.server.joinAll();
+    const out = prompt_out.written();
+    // turn 以 cancelled 收尾；历史里也有一条 turn_end(cancelled)
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"stopReason\":\"cancelled\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+}
+
+test "turn 已完成但 reap 未跑时，下一个 prompt 不被僵尸条目挡住" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(new_out);
+    const session_id = (try expectJson(new_out, a)).object.get("result").?.object.get("sessionId").?.string;
+
+    // 第一个 prompt：只 handleLine 不 joinAll，模拟 run() 循环里
+    // 「worker 已跑完、reap 还没轮到」的真实窗口。
+    var out1: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out1.deinit();
+    const o1 = Out{ .writer = &out1.writer, .mutex = &f.server.write_mutex, .io = f.server.io };
+    const prompt = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}}}", .{session_id});
+    try f.server.handleLine(prompt, o1);
+
+    // 等 worker 跑完（不调 joinAll，条目留在 map 里当僵尸）。
+    if (f.server.running.get(1)) |turn| {
+        while (!turn.done.load(.acquire)) std.Thread.yield() catch {};
+    } else return error.SkipZigTest;
+
+    // 旧代码这里会被 contains(agent_id) 误拒；修后由 reap 兜住。
+    var out2: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out2.deinit();
+    const o2 = Out{ .writer = &out2.writer, .mutex = &f.server.write_mutex, .io = f.server.io };
+    const prompt2 = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"again\"}}]}}}}", .{session_id});
+    try f.server.handleLine(prompt2, o2);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "already running") == null);
+
+    f.server.joinAll();
+    try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
 }

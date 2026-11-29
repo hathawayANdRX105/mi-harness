@@ -2,7 +2,7 @@
 //! 端点 / 密钥 / 模型名来自 Config（src/config/root.zig）。
 
 const std = @import("std");
-const Tool = @import("tool.zig").Tool;
+const Tool = @import("tool/root.zig").Tool;
 const Agent = @import("agent.zig");
 
 const Json = std.json;
@@ -36,6 +36,8 @@ pub const Model = struct {
         /// 可选：边收边通知增量。为 null 时行为与非流式完全一致。
         /// Agent 的循环不关心它——流式是观察，不是控制流。
         sink: ?Sink = null,
+        /// 可选：取消标志。读流时每个分片检查一次，置位就断开返回 Cancelled。
+        cancel: ?*const std.atomic.Value(bool) = null,
     };
     pub const Response = struct {
         text: []const u8,
@@ -195,7 +197,7 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
     // 有些兼容网关会忽略 stream=true 直接回 JSON，按 content-type 分流。
 
     const parsed = if (is_sse)
-        try readSse(allocator, reader, value.sink)
+        try readSse(allocator, reader, value.sink, value.cancel)
     else readPlain: {
         var response_body: std.Io.Writer.Allocating = .init(allocator);
         _ = reader.streamRemaining(&response_body.writer) catch |err| {
@@ -232,7 +234,7 @@ fn preview(bytes: []const u8) []const u8 {
 // 回调拿到的切片指向请求 arena，回调返回后不再保证有效。
 
 /// 读 OpenAI 兼容的 SSE 流：一边把增量交给 sink，一边累积出完整 Response。
-fn readSse(allocator: std.mem.Allocator, reader: *std.Io.Reader, sink: ?Model.Sink) Model.CallError!Model.Response {
+fn readSse(allocator: std.mem.Allocator, reader: *std.Io.Reader, sink: ?Model.Sink, cancel: ?*const std.atomic.Value(bool)) Model.CallError!Model.Response {
     var acc: Accumulator = .{ .sink = sink };
     var line: std.Io.Writer.Allocating = .init(allocator);
     defer line.deinit();
@@ -246,6 +248,9 @@ fn readSse(allocator: std.mem.Allocator, reader: *std.Io.Reader, sink: ?Model.Si
         };
 
         try acc.consumeLine(allocator, line.written());
+
+        // 取消在分片之间生效：已经收到的内容丢弃，由 Agent 记 turn_end(cancelled)。
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
         if (framed == null) break;
         reader.toss(1);
@@ -437,13 +442,35 @@ fn buildTools(allocator: std.mem.Allocator, specs: []const Tool) !?Value {
         var function_obj: Json.ObjectMap = .{};
         try function_obj.put(allocator, "name", .{ .string = spec.name });
         try function_obj.put(allocator, "description", .{ .string = spec.description });
-        try function_obj.put(allocator, "parameters", .{ .object = .{} });
+        // 真 schema：Tool.Parameters 是单一事实源，模型才能给出正确参数。
+        try function_obj.put(allocator, "parameters", try parametersSchema(allocator, spec.parameters));
+
         var tool_obj: Json.ObjectMap = .{};
         try tool_obj.put(allocator, "type", .{ .string = "function" });
         try tool_obj.put(allocator, "function", .{ .object = function_obj });
         try array.append(.{ .object = tool_obj });
     }
     return .{ .array = array };
+}
+
+fn parametersSchema(allocator: std.mem.Allocator, parameters: Tool.Parameters) !Value {
+    var schema: Json.ObjectMap = .{};
+    try schema.put(allocator, "type", .{ .string = "object" });
+
+    var properties: Json.ObjectMap = .{};
+    for (parameters.properties) |property| {
+        var p: Json.ObjectMap = .{};
+        try p.put(allocator, "type", .{ .string = property.kind.jsonName() });
+        try p.put(allocator, "description", .{ .string = property.description });
+        try properties.put(allocator, property.name, .{ .object = p });
+    }
+    try schema.put(allocator, "properties", .{ .object = properties });
+
+    var required: Json.Array = .init(allocator);
+    for (parameters.required) |name| try required.append(.{ .string = name });
+    try schema.put(allocator, "required", .{ .array = required });
+
+    return .{ .object = schema };
 }
 
 fn message(allocator: std.mem.Allocator, role: []const u8, content: []const u8) !Value {

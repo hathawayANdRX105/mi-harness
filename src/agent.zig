@@ -3,7 +3,7 @@
 //! Storage 与 Model 只读写这些类型。
 
 const std = @import("std");
-const Tool = @import("tool.zig").Tool;
+const Tool = @import("tool/root.zig").Tool;
 const Model = @import("model.zig").Model;
 
 const system_prompt = "You are a helpful coding agent.";
@@ -26,6 +26,35 @@ pub const Part = union(enum) {
 };
 
 pub const Record = struct { id: u64, parent_id: ?u64, turn_id: u64, part: Part };
+
+/// dispatch 产生的工具事件，给上层做展示/审批。
+/// `result` 里的切片只在回调期间有效，要保留必须自己 copy。
+pub const ToolEvent = union(enum) {
+    call: Tool.Call,
+    result: Tool.Result,
+};
+
+pub const ToolObserver = struct {
+    context: *anyopaque,
+    onEvent: *const fn (context: *anyopaque, event: ToolEvent) void,
+};
+
+/// 一个 turn 期间的上行观察者：模型增量 + 工具事件。
+/// 两者都是观察，不参与控制流；传空结构就是完全不观察。
+pub const Observer = struct {
+    model: ?Model.Sink = null,
+    tool: ?ToolObserver = null,
+};
+
+/// turn 级控制：取消标志由外层（ACP worker）持有，Agent 只在安全点检查。
+pub const Control = struct {
+    cancel: ?*const std.atomic.Value(bool) = null,
+
+    fn cancelled(self: Control) bool {
+        const flag = self.cancel orelse return false;
+        return flag.load(.acquire);
+    }
+};
 
 pub const Agent = struct {
     id: u64,
@@ -83,9 +112,10 @@ pub const Agent = struct {
     }
 
     /// 一个 turn：请求 -> 有工具调用就执行 -> 重复，直到模型停止或用完迭代预算。
-    /// `sink` 可选：把模型的增量输出实时交给上层（ACP 写帧、CLI 打印）。
+    /// `observer` 可选：把模型增量与工具事件实时交给上层（ACP 写帧、CLI 打印）。
+    /// `env` 是工具执行环境（cwd 等），来自调度层。
     /// 循环本身不变——流式是观察，不是控制流。
-    pub fn run(self: *Agent, model: *const Model, tools: []const Tool, input: []const u8, max_iters: u32, sink: ?Model.Sink) StopReason {
+    pub fn run(self: *Agent, model: *const Model, tools: []const Tool, input: []const u8, max_iters: u32, observer: Observer, control: Control, env: Tool.Env) StopReason {
         const allocator = self.allocator orelse return .{ .failed = "no allocator" };
         const turn_id = self.next_turn_id;
 
@@ -94,12 +124,19 @@ pub const Agent = struct {
 
         var iter: u32 = 0;
         while (iter < max_iters) : (iter += 1) {
+            if (control.cancelled()) return self.failTurn(turn_id, .cancelled);
+
             const response = model.request(allocator, .{
                 .history = self.records.items,
-                .sink = sink,
+                .sink = observer.model,
+                .cancel = control.cancel,
                 .system = system_prompt,
                 .tools = tools,
-            }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
+            }) catch |err| switch (err) {
+                // 流式读循环里的取消：不再继续，按 cancelled 收尾。
+                error.Cancelled => return self.failTurn(turn_id, .cancelled),
+                else => return self.failTurn(turn_id, .{ .failed = @errorName(err) }),
+            };
             defer response.deinit(allocator);
 
             if (response.reasoning) |reasoning| {
@@ -117,7 +154,8 @@ pub const Agent = struct {
             }
 
             for (response.tool_calls) |call| {
-                self.dispatch(tools, turn_id, call) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
+                if (control.cancelled()) return self.failTurn(turn_id, .cancelled);
+                self.dispatch(tools, turn_id, call, observer, env) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
             }
         }
 
@@ -130,27 +168,86 @@ pub const Agent = struct {
         return reason;
     }
 
-    fn dispatch(self: *Agent, tools: []const Tool, turn_id: u64, call: Tool.Call) std.mem.Allocator.Error!void {
+    fn dispatch(self: *Agent, tools: []const Tool, turn_id: u64, call: Tool.Call, observer: Observer, env: Tool.Env) std.mem.Allocator.Error!void {
         const allocator = self.allocator orelse return error.OutOfMemory;
         const tool = findTool(tools, call.name) orelse {
-            try self.append(turn_id, .{ .tool_result = .{ .call_id = call.id, .output = "tool not found", .failed = true } });
+            const output = "tool not found";
+            emitTool(observer, .{ .result = .{ .call_id = call.id, .output = output, .failed = true } });
+            try self.append(turn_id, .{ .tool_result = .{ .call_id = call.id, .output = output, .failed = true } });
             return;
         };
-        const result = tool.invoke(allocator, call) catch |err| {
+
+        // 先告诉上层「要调这个工具」，再校验/执行；失败也会走到 result 事件。
+        emitTool(observer, .{ .call = call });
+
+        // 参数先过 schema：模型给错时把错误文本回给它，让它在下一轮纠正，
+        // 而不是让工具实现去猜。校验失败不炸 turn。
+        if (try validateArguments(allocator, tool, call.arguments)) |message| {
+            defer allocator.free(message);
+            emitTool(observer, .{ .result = .{ .call_id = call.id, .output = message, .failed = true } });
+            try self.append(turn_id, .{ .tool_result = .{ .call_id = call.id, .output = message, .failed = true } });
+            return;
+        }
+
+        const result = tool.invoke(allocator, call, env) catch |err| {
             const output = try std.fmt.allocPrint(allocator, "tool failed: {s}", .{@errorName(err)});
             defer allocator.free(output);
+            emitTool(observer, .{ .result = .{ .call_id = call.id, .output = output, .failed = true } });
             try self.append(turn_id, .{ .tool_result = .{ .call_id = call.id, .output = output, .failed = true } });
             return;
         };
         defer allocator.free(result.call_id);
         defer allocator.free(result.output);
 
+        emitTool(observer, .{ .result = result });
         try self.append(turn_id, .{ .tool_result = .{ .call_id = result.call_id, .output = result.output, .failed = result.failed } });
     }
 };
 
+fn emitTool(observer: Observer, event: ToolEvent) void {
+    if (observer.tool) |tool| tool.onEvent(tool.context, event);
+}
+
 fn findTool(tools: []const Tool, name: []const u8) ?Tool {
     for (tools) |tool| if (std.mem.eql(u8, tool.name, name)) return tool;
+    return null;
+}
+
+/// 按工具的 schema 校验模型给出的 arguments。
+/// 返回 null 表示合法；否则返回错误说明（调用方负责 free）。
+/// 只校验必需字段的缺失与类型；未知字段放行（有的模型会多给，交给工具实现自己处理）。
+fn validateArguments(allocator: std.mem.Allocator, tool: Tool, arguments: []const u8) std.mem.Allocator.Error!?[]u8 {
+    // 解析结果只在本次校验里用，挂在局部 arena 上；返回的错误文案才用调用方
+    // 的 allocator，避免把整棵 JSON 树带进 agent 的长生命周期内存。
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), arguments, .{}) catch
+        return try std.fmt.allocPrint(allocator, "invalid arguments: not valid JSON", .{});
+    if (parsed != .object)
+        return try std.fmt.allocPrint(allocator, "invalid arguments: must be a JSON object", .{});
+
+    for (tool.parameters.required) |name| {
+        const value = parsed.object.get(name) orelse
+            return try std.fmt.allocPrint(allocator, "invalid arguments: missing \"{s}\"", .{name});
+
+        // required 里的字段没有对应的 properties 定义：工具 schema 自身写错了。
+        // 存在性已经检查过，类型校验只能跳过——打个 stderr 让工具作者看见。
+        const property: ?Tool.Parameters.Property = for (tool.parameters.properties) |p| {
+            if (std.mem.eql(u8, p.name, name)) break p;
+        } else null;
+        const kind = (property orelse {
+            std.debug.print("tool {s}: required 字段 {s} 缺少 properties 定义，类型校验被跳过\n", .{ tool.name, name });
+            continue;
+        }).kind;
+        const matches = switch (kind) {
+            .string => value == .string,
+            .integer => value == .integer,
+            .boolean => value == .bool,
+        };
+        if (!matches)
+            return try std.fmt.allocPrint(allocator, "invalid arguments: \"{s}\" must be {s}", .{ name, kind.jsonName() });
+    }
     return null;
 }
 
@@ -204,6 +301,10 @@ pub fn deinitPart(allocator: std.mem.Allocator, part: Part) void {
 
 // ---- 测试 ----
 
+fn testEnv() Tool.Env {
+    return .{ .io = std.testing.io, .cwd = "." };
+}
+
 const FakeModel = struct {
     responses: []const Model.Response,
     index: usize = 0,
@@ -226,7 +327,7 @@ test "run：记录 reasoning，空 assistant 不落盘" {
     var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
-    const reason = agent.run(&model, &.{}, "hi", 3, null);
+    const reason = agent.run(&model, &.{}, "hi", 3, .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
     try std.testing.expectEqual(@as(usize, 3), agent.records.items.len); // input, reasoning, turn_end
     try std.testing.expectEqualStrings("think", agent.records.items[1].part.reasoning);
@@ -240,8 +341,99 @@ test "run：模型失败也补 turn_end" {
     var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
-    const reason = agent.run(&model, &.{}, "hi", 3, null);
+    const reason = agent.run(&model, &.{}, "hi", 3, .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(reason) == .failed);
     try std.testing.expectEqual(@as(usize, 2), agent.records.items.len); // input, turn_end
     try std.testing.expect(std.meta.activeTag(agent.records.items[1].part) == .turn_end);
+}
+
+test "validateArguments：缺必需字段、类型不对、格式不对都返回说明" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tool = Tool{
+        .name = "read",
+        .description = "",
+        .risk = .read,
+        .parameters = .{
+            .properties = &.{
+                .{ .name = "path", .kind = .string, .description = "file path" },
+                .{ .name = "limit", .kind = .integer, .description = "max lines" },
+            },
+            .required = &.{"path"},
+        },
+    };
+
+    try std.testing.expect(try validateArguments(a, tool, "{\"path\":\"a.txt\"}") == null);
+
+    const missing = (try validateArguments(a, tool, "{}")).?;
+    try std.testing.expectEqualStrings("invalid arguments: missing \"path\"", missing);
+
+    const wrong = (try validateArguments(a, tool, "{\"path\":42}")).?;
+    try std.testing.expectEqualStrings("invalid arguments: \"path\" must be string", wrong);
+
+    const not_object = (try validateArguments(a, tool, "[1]")).?;
+    try std.testing.expectEqualStrings("invalid arguments: must be a JSON object", not_object);
+
+    const not_json = (try validateArguments(a, tool, "nope")).?;
+    try std.testing.expectEqualStrings("invalid arguments: not valid JSON", not_json);
+}
+
+test "dispatch：参数不合法时回给模型一条 failed 结果，不执行工具" {
+    const fake_invoke = struct {
+        var called: bool = false;
+        fn invoke(context: *anyopaque, allocator: std.mem.Allocator, call: Tool.Call, env: Tool.Env) Tool.Error!Tool.Result {
+            _ = context;
+            _ = env;
+            called = true;
+            return .{
+                .call_id = allocator.dupe(u8, call.id) catch return error.OutOfMemory,
+                .output = allocator.dupe(u8, "ok") catch return error.OutOfMemory,
+                .failed = false,
+            };
+        }
+    };
+
+    const tool = Tool{
+        .name = "read",
+        .description = "",
+        .risk = .read,
+        .parameters = .{ .required = &.{"path"}, .properties = &.{.{ .name = "path", .kind = .string, .description = "" }} },
+        .invoke_fn = fake_invoke.invoke,
+    };
+    fake_invoke.called = false;
+
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
+    defer agent.deinit();
+    try agent.append(1, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{}" } });
+    try agent.dispatch(&.{tool}, 1, .{ .id = "c1", .name = "read", .arguments = "{}" }, .{}, testEnv());
+
+    try std.testing.expect(!fake_invoke.called);
+    try std.testing.expectEqual(@as(usize, 2), agent.records.items.len);
+    const result = agent.records.items[1].part.tool_result;
+    try std.testing.expect(result.failed);
+    try std.testing.expectEqualStrings("invalid arguments: missing \"path\"", result.output);
+}
+
+test "dispatch：工具拿得到调度层给的 cwd" {
+    const fake_invoke = struct {
+        var seen: []const u8 = "";
+        fn invoke(context: *anyopaque, allocator: std.mem.Allocator, call: Tool.Call, env: Tool.Env) Tool.Error!Tool.Result {
+            _ = context;
+            seen = env.cwd;
+            return .{
+                .call_id = allocator.dupe(u8, call.id) catch return error.OutOfMemory,
+                .output = allocator.dupe(u8, "ok") catch return error.OutOfMemory,
+                .failed = false,
+            };
+        }
+    };
+
+    const tool = Tool{ .name = "bash", .description = "", .risk = .write, .invoke_fn = fake_invoke.invoke };
+
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
+    defer agent.deinit();
+    try agent.dispatch(&.{tool}, 1, .{ .id = "c1", .name = "bash", .arguments = "{}" }, .{}, .{ .io = std.testing.io, .cwd = "/tmp/project" });
+    try std.testing.expectEqualStrings("/tmp/project", fake_invoke.seen);
 }

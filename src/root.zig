@@ -1,19 +1,32 @@
-//! `src/` 的入口：测试根。
+//! `src/` 的入口：测试根 + 对外模块根。
 //!
 //! Zig 只会运行「从测试根文件可达」的代码里的 test 块，所以这里把每个模块
-//! 都 `@import` 一次，`zig build test` 才能收集到全部测试。
+//! 都 `@import` 一次，`zig build test` 才能收集到全部单元测试。
 //!
 //! 为什么不是 `main.zig`：`main.zig` 是可执行文件入口，测试根一旦放进去，
 //! 跑测试就等于编译整个 exe；两者职责不同，分开更清楚。
-//! 为什么不是 `lib.zig`：本项目目前只产出 exe，没有库 API 需要导出，
-//! 等真的需要对外暴露类型时，这里再补 `pub const` 重导出。
+//!
+//! 同时这里也是 `tests/live.zig`（集成测试）通过命名模块 `kymido` 引用的
+//! 模块根：集成测试在 tests/ 目录下，通过 `@import("kymido")` 拿到 src/
+//! 的类型，不必把测试文件塞进 src/。需要对外暴露什么类型就在下面补一行。
+
+pub const Model = @import("model.zig").Model;
+pub const OpenAiModel = @import("model.zig").OpenAiModel;
+pub const Agent = @import("agent.zig");
+pub const Scheduler = @import("runtime/scheduler.zig").Scheduler;
+pub const Storage = @import("storage/storage.zig").Storage;
+pub const Tool = @import("tool/root.zig").Tool;
+pub const tool = @import("tool/root.zig");
+pub const config = @import("config/root.zig");
+pub const env = @import("config/env.zig");
 
 test {
-    _ = @import("agent.zig");
-    _ = @import("model.zig");
-    _ = @import("tool.zig");
+    _ = Model;
+    _ = Agent;
+    _ = tool;
     _ = @import("acp.zig");
-    _ = @import("runtime/scheduler.zig");
-    _ = @import("storage/storage.zig");
-    _ = @import("config/root.zig");
+    _ = Scheduler;
+    _ = Storage;
+    _ = config;
+    _ = env;
 }

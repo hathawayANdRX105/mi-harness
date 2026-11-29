@@ -22,6 +22,7 @@ const Config = @import("config/root.zig");
 const file = @import("config/file.zig");
 const env = @import("config/env.zig");
 const Acp = @import("acp.zig");
+const tool = @import("tool/root.zig");
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 const Storage = @import("storage/storage.zig").Storage;
 
@@ -81,7 +82,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── 5. 调度 ────────────────────────────────────────────────────
     // 调度层只负责「注册 Agent / 跑一个 turn / 落盘」，循环逻辑在 Agent 里。
-    var scheduler = Scheduler.init(gpa_allocator, &storage, &model, &.{}, cfg.max_iters);
+    // 工具注册表是硬编码的：工具不是编译项，也不需要用户配置。
+    var scheduler = Scheduler.init(gpa_allocator, io, &storage, &model, tool.registry, cfg.max_iters);
     defer scheduler.deinit();
 
     // ── 6. 选模式 ──────────────────────────────────────────────────
@@ -99,34 +101,59 @@ fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler) !void
     try server.run();
 }
 
-/// CLI 模式：恢复历史 → 跑一个 turn → 把记录打出来。
+/// CLI 的 sink：模型增量实时打到 stderr。
+/// 前缀只在第一个分片前打一次，结尾由 finish 补换行。
+const CliSink = struct {
+    state: enum { idle, in_reasoning, in_text } = .idle,
+
+    fn onDelta(context: *anyopaque, delta: Model.Model.Delta) void {
+        const self: *CliSink = @ptrCast(@alignCast(context));
+        switch (delta) {
+            .reasoning => |chunk| {
+                if (self.state != .in_reasoning) {
+                    std.debug.print("\n[reasoning] ", .{});
+                    self.state = .in_reasoning;
+                }
+                std.debug.print("{s}", .{chunk});
+            },
+            .text => |chunk| {
+                if (self.state != .in_text) {
+                    std.debug.print("\n[assistant] ", .{});
+                    self.state = .in_text;
+                }
+                std.debug.print("{s}", .{chunk});
+            },
+        }
+    }
+
+    fn finish(self: *CliSink) void {
+        if (self.state != .idle) std.debug.print("\n", .{});
+    }
+};
+
+/// CLI 模式：恢复历史 → 跑一个 turn → 增量实时打印；工具事件在发生时补打。
 fn runOnce(scheduler: *Scheduler, prompt: []const u8) !void {
     try scheduler.restore(cli_agent_id);
 
-    const turn = try scheduler.runTurn(cli_agent_id, prompt, null);
+    std.debug.print("[input] {s}\n", .{prompt});
+
+    var sink = CliSink{};
+    const turn = try scheduler.runTurn(cli_agent_id, prompt, .{ .model = .{ .context = &sink, .onDelta = CliSink.onDelta } }, .{});
+    sink.finish();
+
+    // 文本/思维链已实时打印；这里只补打 sink 覆盖不到的工具事件。
+    for (turn.added) |record| switch (record.part) {
+        .tool_call => |call| std.debug.print("[tool_call] {s}({s})\n", .{ call.name, call.arguments }),
+        .tool_result => |result| std.debug.print("[tool_result] {s} failed={}\n", .{ result.output, result.failed }),
+        else => {},
+    };
+
     switch (turn.reason) {
         .failed => |message| {
             std.debug.print("stop: failed: {s}\n", .{message});
             return error.TurnFailed;
         },
         else => printReason(turn.reason),
-    }
-
-    const agent = scheduler.getAgent(cli_agent_id) orelse return;
-    printRecords(agent.records.items);
-}
-
-/// 逐条打印记录。turn_end 没有可读内容，跳过。
-fn printRecords(records: []const Agent.Record) void {
-    for (records) |record| {
-        switch (record.part) {
-            .input => |text| std.debug.print("[input] {s}\n", .{text}),
-            .reasoning => |text| std.debug.print("[reasoning] {s}\n", .{text}),
-            .assistant => |text| std.debug.print("[assistant] {s}\n", .{text}),
-            .tool_call => |call| std.debug.print("[tool_call] {s}({s})\n", .{ call.name, call.arguments }),
-            .tool_result => |result| std.debug.print("[tool_result] {s} failed={}\n", .{ result.output, result.failed }),
-            .turn_end => {},
-        }
     }
 }
 

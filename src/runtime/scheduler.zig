@@ -4,12 +4,13 @@
 
 const std = @import("std");
 const Model = @import("../model.zig").Model;
-const Tool = @import("../tool.zig").Tool;
+const Tool = @import("../tool/root.zig").Tool;
 const Agent = @import("../agent.zig");
 const Storage = @import("../storage/storage.zig").Storage;
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     storage: *Storage,
     model: *const Model,
     tools: []const Tool,
@@ -18,6 +19,9 @@ pub const Scheduler = struct {
     agents: std.AutoHashMapUnmanaged(u64, *Agent.Agent) = .empty,
     /// 下一个候选 id；新建 Agent 时从这里开始找空位。
     next_agent_id: u64 = 1,
+    /// 每个会话的工作目录（工具的执行环境）。ACP 由 session/new、session/load
+    /// 传入；CLI 用进程 cwd（默认 "."）。不落盘：ACP 的 load 请求本来就带 cwd。
+    cwds: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
 
     pub const Error = std.mem.Allocator.Error || Storage.Error || error{
         AgentExists,
@@ -26,8 +30,8 @@ pub const Scheduler = struct {
         IdSpaceExhausted,
     };
 
-    pub fn init(allocator: std.mem.Allocator, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
-        return .{ .allocator = allocator, .storage = storage, .model = model, .tools = tools, .max_iters = max_iters };
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
+        return .{ .allocator = allocator, .io = io, .storage = storage, .model = model, .tools = tools, .max_iters = max_iters };
     }
 
     pub fn deinit(self: *Scheduler) void {
@@ -37,6 +41,24 @@ pub const Scheduler = struct {
             self.allocator.destroy(agent.*);
         }
         self.agents.deinit(self.allocator);
+
+        var cwd_it = self.cwds.valueIterator();
+        while (cwd_it.next()) |cwd| self.allocator.free(cwd.*);
+        self.cwds.deinit(self.allocator);
+    }
+
+    /// 设置会话的工作目录（工具的执行环境）。重复设置时替换旧值。
+    pub fn setCwd(self: *Scheduler, agent_id: u64, cwd: []const u8) Error!void {
+        const owned = try self.allocator.dupe(u8, cwd);
+        errdefer self.allocator.free(owned);
+        if (self.cwds.fetchPut(self.allocator, agent_id, owned) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        }) |old| self.allocator.free(old.value);
+    }
+
+    /// 未设置的会话回落到进程 cwd。
+    pub fn cwdOf(self: *Scheduler, agent_id: u64) []const u8 {
+        return self.cwds.get(agent_id) orelse ".";
     }
 
     pub fn register(self: *Scheduler, agent: Agent.Agent) Error!void {
@@ -104,10 +126,10 @@ pub const Scheduler = struct {
 
     /// 跑一个 turn：Agent 的循环往 records 里追加，然后把新增部分落盘。
     /// 返回新增的记录，避免调用方自己记 start 下标再去翻 Agent 内部。
-    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, sink: ?Model.Sink) Error!Turn {
+    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, observer: Agent.Observer, control: Agent.Control) Error!Turn {
         const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
         const history_start = agent.records.items.len;
-        const reason = agent.run(self.model, self.tools, input, self.max_iters, sink);
+        const reason = agent.run(self.model, self.tools, input, self.max_iters, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
 
         self.storage.appendTurn(agent_id, agent.records.items[history_start..]) catch |err| {
             agent.rollbackTo(history_start);
@@ -138,7 +160,7 @@ test "create：跳过已注册和已有历史的 id" {
     try storage.appendTurn(1, &records);
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
     defer scheduler.deinit();
     try scheduler.register(Agent.Agent{ .id = 2, .allocator = std.testing.allocator });
 
