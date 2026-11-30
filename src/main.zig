@@ -86,6 +86,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // 工具注册表是硬编码的：工具不是编译项，也不需要用户配置。
     var scheduler = Scheduler.init(gpa_allocator, io, &storage, &model, tool.registry, cfg.max_iters);
     defer scheduler.deinit();
+    // 压缩阈值按窗口占比触发；窗口与五档比例都来自配置层。
+    scheduler.context_options = .{
+        .window_tokens = cfg.context_window_tokens,
+        .thresholds = .{
+            .budget_reduce = cfg.context_ratio_reduce,
+            .snip = cfg.context_ratio_snip,
+            .microcompact = cfg.context_ratio_microcompact,
+            .context_collapse = cfg.context_ratio_collapse,
+            .auto_compact = cfg.context_ratio_auto_compact,
+        },
+    };
 
     // ── 6. 选模式 ──────────────────────────────────────────────────
     // ACP 模式把 stdin/stdout 全让给协议帧，普通输出一律不能有。

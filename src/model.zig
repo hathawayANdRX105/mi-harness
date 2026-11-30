@@ -4,6 +4,7 @@
 const std = @import("std");
 const Tool = @import("tool/root.zig").Tool;
 const Agent = @import("agent.zig");
+const Context = @import("context/root.zig");
 
 const Json = std.json;
 const Value = Json.Value;
@@ -38,6 +39,8 @@ pub const Model = struct {
         sink: ?Sink = null,
         /// 可选：取消标志。读流时每个分片检查一次，置位就断开返回 Cancelled。
         cancel: ?*const std.atomic.Value(bool) = null,
+        /// 压缩策略参数（窗口/阈值）；默认值即可，测试注入小窗口验证 S1/S2。
+        context_options: Context.Options = .initial,
     };
     pub const Response = struct {
         text: []const u8,
@@ -133,7 +136,7 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
 
     var messages: Json.Array = .init(allocator);
     if (value.system.len != 0) try messages.append(try message(allocator, "system", value.system));
-    try appendHistory(allocator, &messages, value.history);
+    try appendHistory(allocator, &messages, value.history, value.context_options);
 
     var body: Json.ObjectMap = .{};
     try body.put(allocator, "model", .{ .string = self.config.model });
@@ -396,9 +399,17 @@ const Accumulator = struct {
 /// 把记录历史转成 OpenAI messages。
 /// 同一次 assistant 响应里的 content 与多个 tool_calls 必须合成一条消息，
 /// 否则并行工具调用回放不符合协议。单独的 reasoning 记录不回传。
-fn appendHistory(allocator: std.mem.Allocator, messages: *Json.Array, history: []const Agent.Record) !void {
+/// 压缩：检查点边界之前的记录不发；S1/S2 在这层改写旧工具输出（records 不动）。
+fn appendHistory(allocator: std.mem.Allocator, messages: *Json.Array, history: []const Agent.Record, options: Context.Options) !void {
+    try Context.addSummaryPrefix(allocator, messages, history);
+    const plan = Context.viewPlan(history, options);
+    const boundary = Context.summaryBoundary(history);
+
     var i: usize = 0;
     while (i < history.len) : (i += 1) {
+        if (boundary) |until| {
+            if (history[i].id <= until) continue;
+        }
         switch (history[i].part) {
             .input => |text| try messages.append(try message(allocator, "user", text)),
             .reasoning => {},
@@ -429,7 +440,14 @@ fn appendHistory(allocator: std.mem.Allocator, messages: *Json.Array, history: [
                 try messages.append(try assistantMessage(allocator, "", calls.items));
                 i = j - 1;
             },
-            .tool_result => |result| try messages.append(try toolResultMessage(allocator, result)),
+            .tool_result => |result| {
+                if (try Context.viewToolResult(allocator, history, plan, i)) |rewritten| {
+                    try messages.append(try toolResultMessage(allocator, .{ .call_id = result.call_id, .output = rewritten, .failed = result.failed }));
+                } else {
+                    try messages.append(try toolResultMessage(allocator, result));
+                }
+            },
+            .summary => {},
             .turn_end => {},
         }
     }
@@ -770,7 +788,7 @@ test "历史回放：content 与多个 tool_calls 合并成一条 assistant 消�
     defer arena.deinit();
     const a = arena.allocator();
     var messages: Json.Array = .init(a);
-    try appendHistory(a, &messages, &records);
+    try appendHistory(a, &messages, &records, Context.Options.initial);
 
     try std.testing.expectEqual(@as(usize, 3), messages.items.len);
     const assistant = messages.items[1];

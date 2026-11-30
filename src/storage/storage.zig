@@ -286,6 +286,26 @@ test "appendTurn/loadHistory：reasoning 往返" {
     try std.testing.expectEqualStrings("hello", loaded[2].part.assistant);
 }
 
+test "appendTurn/loadHistory：summary 记录往返" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+
+    const records = [_]Agent.Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+        .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .summary = .{ .until = 1, .text = "old" } } },
+        .{ .id = 3, .parent_id = 2, .turn_id = 1, .part = .{ .input = "next" } },
+    };
+    try storage.appendTurn(1, &records);
+
+    const loaded = try storage.loadHistory(1, std.testing.allocator);
+    defer Storage.freeHistory(std.testing.allocator, loaded);
+
+    try std.testing.expectEqual(@as(usize, 3), loaded.len);
+    try std.testing.expectEqual(@as(u64, 1), loaded[1].part.summary.until);
+    try std.testing.expectEqualStrings("old", loaded[1].part.summary.text);
+}
+
 test "appendTurn：重复追加同一批记录返回 HistoryConflict" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -670,7 +670,7 @@ fn replayHistory(out: Out, a: std.mem.Allocator, session_id: []const u8, records
             .input => |text| try sendContentUpdate(out, a, session_id, "user_message_chunk", text),
             .reasoning => |text| try sendContentUpdate(out, a, session_id, "agent_thought_chunk", text),
             .assistant => |text| try sendContentUpdate(out, a, session_id, "agent_message_chunk", text),
-            .tool_call, .tool_result, .turn_end => {},
+            .tool_call, .tool_result, .summary, .turn_end => {},
         }
     }
 }

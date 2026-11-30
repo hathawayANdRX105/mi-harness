@@ -7,6 +7,7 @@ const Model = @import("../model.zig").Model;
 const Tool = @import("../tool/root.zig").Tool;
 const Agent = @import("../agent.zig");
 const Storage = @import("../storage/storage.zig");
+const Context = @import("../context/root.zig");
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
@@ -15,6 +16,8 @@ pub const Scheduler = struct {
     model: *const Model,
     tools: []const Tool,
     max_iters: u32,
+    /// 压缩策略（窗口/阈值），由 main 从 Config 注入；默认值供测试。
+    context_options: Context.Options = .initial,
     /// 已注册的 Agent，key 是 agent id。ACP 的 sessionId 就映射到这里的 id。
     agents: std.AutoHashMapUnmanaged(u64, *Agent.Agent) = .empty,
     /// 下一个候选 id；新建 Agent 时从这里开始找空位。
@@ -136,6 +139,8 @@ pub const Scheduler = struct {
     /// 返回新增的记录，避免调用方自己记 start 下标再去翻 Agent 内部。
     pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, observer: Agent.Observer, control: Agent.Control) Error!Turn {
         const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
+        // 压缩策略统一由调度层注入，Agent 不感知配置来源。
+        agent.context_options = self.context_options;
         const history_start = agent.records.items.len;
         const reason = agent.run(self.model, self.tools, input, self.max_iters, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
 
@@ -174,4 +179,23 @@ test "create：跳过已注册和已有历史的 id" {
 
     try std.testing.expectEqual(@as(u64, 3), try scheduler.create());
     try std.testing.expectEqual(@as(u64, 4), try scheduler.create());
+}
+
+test "runTurn：把调度层的压缩配置注入 Agent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = Storage.Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+
+    const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    defer scheduler.deinit();
+
+    scheduler.context_options = .{ .window_tokens = 4_096, .thresholds = .{ .budget_reduce = 0.65 } };
+
+    const agent_id = try scheduler.create();
+    _ = scheduler.runTurn(agent_id, "hi", .{}, .{}) catch {};
+
+    const agent = scheduler.getAgent(agent_id).?;
+    try std.testing.expectEqual(@as(usize, 4_096), agent.context_options.window_tokens);
+    try std.testing.expectEqual(@as(f32, 0.65), agent.context_options.thresholds.budget_reduce);
 }

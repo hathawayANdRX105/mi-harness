@@ -19,6 +19,7 @@ pub const Tool = @import("tool/root.zig").Tool;
 pub const tool = @import("tool/root.zig");
 pub const config = @import("config/root.zig");
 pub const env = @import("config/env.zig");
+pub const context = @import("context/root.zig");
 
 test {
     _ = Model;
@@ -27,6 +28,7 @@ test {
     _ = @import("acp.zig");
     _ = Scheduler;
     _ = Storage;
-    _ = config;
     _ = env;
+    _ = context;
+    _ = config;
 }

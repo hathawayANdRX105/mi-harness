@@ -5,6 +5,7 @@
 const std = @import("std");
 const Tool = @import("tool/root.zig").Tool;
 const Model = @import("model.zig").Model;
+const Context = @import("context/root.zig");
 
 const system_prompt = "You are a helpful coding agent.";
 
@@ -15,6 +16,13 @@ pub const StopReason = union(enum) {
     failed: []const u8,
 };
 
+/// 压缩检查点：`id ≤ until` 的记录已由 `text` 摘要取代（发送视图跳过，
+/// 落盘记录全量保留）。
+pub const Summary = struct {
+    until: u64,
+    text: []const u8,
+};
+
 pub const Part = union(enum) {
     input: []const u8,
     /// 模型返回的思维链（reasoning_content / reasoning），只展示与落盘。
@@ -22,6 +30,8 @@ pub const Part = union(enum) {
     assistant: []const u8,
     tool_call: Tool.Call,
     tool_result: Tool.Result,
+    /// 压缩检查点；见 `Summary`。
+    summary: Summary,
     turn_end: StopReason,
 };
 
@@ -62,6 +72,8 @@ pub const Agent = struct {
     next_id: u64 = 1,
     next_turn_id: u64 = 1,
     allocator: ?std.mem.Allocator = null,
+    /// 压缩策略参数；默认值即可，测试注入小窗口验证触发。
+    context_options: Context.Options = .initial,
 
     pub fn restore(allocator: std.mem.Allocator, id: u64, records: []Record) Agent {
         var next_id: u64 = 1;
@@ -120,6 +132,20 @@ pub const Agent = struct {
         const turn_id = self.next_turn_id;
 
         self.next_turn_id += 1;
+        // 压缩前先查取消：本轮还没落任何记录，直接返回，不产生只有 turn_end
+        // 的空 turn（currentTurnStart/cutForTurns 都以 .input 为 turn 起点）。
+        if (control.cancelled()) return .cancelled;
+
+        // 压缩在 input 追加之前：切点按「已完成的 turn」算，待发送 input 只计入
+        // 触发占比。压缩失败不阻塞对话（pi-from-scratch 同款安全默认）：
+        // 只有取消终止 turn，其余错误记录后按原历史继续。
+        _ = Context.compactIfNeeded(allocator, model, self, turn_id, Context.estimateTokens(input), self.context_options, control) catch |err| switch (err) {
+            error.Cancelled => return .cancelled,
+            else => blk: {
+                std.debug.print("compact: {s}\n", .{@errorName(err)});
+                break :blk false;
+            },
+        };
         self.append(turn_id, .{ .input = input }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
 
         var iter: u32 = 0;
@@ -132,6 +158,7 @@ pub const Agent = struct {
                 .cancel = control.cancel,
                 .system = system_prompt,
                 .tools = tools,
+                .context_options = self.context_options,
             }) catch |err| switch (err) {
                 // 流式读循环里的取消：不再继续，按 cancelled 收尾。
                 error.Cancelled => return self.failTurn(turn_id, .cancelled),
@@ -263,6 +290,7 @@ pub fn clonePart(allocator: std.mem.Allocator, part: Part) std.mem.Allocator.Err
             const output = try allocator.dupe(u8, result.output);
             break :blk .{ .tool_result = .{ .call_id = call_id, .output = output, .failed = result.failed } };
         },
+        .summary => |summary| .{ .summary = .{ .until = summary.until, .text = try allocator.dupe(u8, summary.text) } },
         .turn_end => |reason| .{ .turn_end = switch (reason) {
             .failed => |text| .{ .failed = try allocator.dupe(u8, text) },
             else => reason,
@@ -292,6 +320,7 @@ pub fn deinitPart(allocator: std.mem.Allocator, part: Part) void {
             allocator.free(result.call_id);
             allocator.free(result.output);
         },
+        .summary => |summary| allocator.free(summary.text),
         .turn_end => |reason| switch (reason) {
             .failed => |text| allocator.free(text),
             else => {},
@@ -436,4 +465,44 @@ test "dispatch：工具拿得到调度层给的 cwd" {
     defer agent.deinit();
     try agent.dispatch(&.{tool}, 1, .{ .id = "c1", .name = "bash", .arguments = "{}" }, .{}, .{ .io = std.testing.io, .cwd = "/tmp/project" });
     try std.testing.expectEqualStrings("/tmp/project", fake_invoke.seen);
+}
+
+test "run：超阈值先写压缩检查点，再发本轮请求" {
+    // 3 个历史 turn，每轮约 500 token；窗口 1200 → 占比 >80%，触发 S3。
+    var turn_buffer: [1_000]u8 = undefined;
+    @memset(turn_buffer[0..], 'x');
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator, .context_options = .{ .window_tokens = 1_200 } };
+    defer agent.deinit();
+
+    var turn: u64 = 1;
+    while (turn <= 3) : (turn += 1) {
+        try agent.append(turn, .{ .input = &turn_buffer });
+        try agent.append(turn, .{ .assistant = &turn_buffer });
+        try agent.append(turn, .{ .turn_end = .completed });
+    }
+
+    // 第 1 次请求是摘要调用，第 2 次是本轮主请求。
+    var fake = FakeModel{ .responses = &.{ .{ .text = "compacted summary" }, .{ .text = "done" } } };
+    const model = Model{ .context = &fake, .request_fn = FakeModel.request };
+
+    const reason = agent.run(&model, &.{}, "继续", 3, .{}, .{}, testEnv());
+    try std.testing.expect(std.meta.activeTag(reason) == .completed);
+
+    // 检查点应位于本轮 input 之前，until 是第一轮最后一条记录。
+    var summary_index: ?usize = null;
+    for (agent.records.items, 0..) |record, i| {
+        if (record.part == .summary) {
+            summary_index = i;
+            break;
+        }
+    }
+    try std.testing.expect(summary_index != null);
+    try std.testing.expectEqual(@as(u64, 3), agent.records.items[summary_index.?].part.summary.until);
+    try std.testing.expectEqualStrings("compacted summary", agent.records.items[summary_index.?].part.summary.text);
+    // 检查点必须在本轮 input 之前（最后一条 input 即本轮）。
+    var input_index: usize = 0;
+    for (agent.records.items, 0..) |record, i| {
+        if (record.part == .input) input_index = i;
+    }
+    try std.testing.expect(summary_index.? < input_index);
 }

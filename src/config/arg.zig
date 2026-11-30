@@ -9,6 +9,12 @@ const Config = @import("root.zig");
 pub const base_url = "--base-url";
 pub const api_key_env = "--api-key-env";
 pub const max_iters = "--max-iters";
+pub const context_window_tokens = "--context-window";
+pub const context_ratio_reduce = "--context-ratio-reduce";
+pub const context_ratio_snip = "--context-ratio-snip";
+pub const context_ratio_microcompact = "--context-ratio-microcompact";
+pub const context_ratio_collapse = "--context-ratio-collapse";
+pub const context_ratio_auto_compact = "--context-ratio-auto-compact";
 
 pub fn load(args: std.process.Args) !Config.Partial {
     var p: Config.Partial = .{};
@@ -39,6 +45,24 @@ pub fn load(args: std.process.Args) !Config.Partial {
                 .max_iters => p.max_iters = std.fmt.parseInt(u32, value, 10) catch {
                     if (!builtin.is_test) std.debug.print("命令行参数 {s}={s} 不是合法整数\n", .{ binding.cli_flag, value });
                     return error.InvalidConfig;
+                },
+                .context_window_tokens => p.context_window_tokens = std.fmt.parseInt(usize, value, 10) catch {
+                    if (!builtin.is_test) std.debug.print("命令行参数 {s}={s} 不是合法整数\n", .{ binding.cli_flag, value });
+                    return error.InvalidConfig;
+                },
+                .context_ratio_reduce, .context_ratio_snip, .context_ratio_microcompact, .context_ratio_collapse, .context_ratio_auto_compact => {
+                    const ratio = std.fmt.parseFloat(f32, value) catch {
+                        if (!builtin.is_test) std.debug.print("命令行参数 {s}={s} 不是合法比例\n", .{ binding.cli_flag, value });
+                        return error.InvalidConfig;
+                    };
+                    switch (binding.field) {
+                        .context_ratio_reduce => p.context_ratio_reduce = ratio,
+                        .context_ratio_snip => p.context_ratio_snip = ratio,
+                        .context_ratio_microcompact => p.context_ratio_microcompact = ratio,
+                        .context_ratio_collapse => p.context_ratio_collapse = ratio,
+                        .context_ratio_auto_compact => p.context_ratio_auto_compact = ratio,
+                        else => unreachable,
+                    }
                 },
                 .models => {}, // 列表只从 ZON 配
             }

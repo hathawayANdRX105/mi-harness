@@ -13,6 +13,7 @@
 //! 「显式设为默认值」；overwrite 只覆盖该层真正设置的字段。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const file = @import("file.zig");
 const env = @import("env.zig");
 const arg = @import("arg.zig");
@@ -30,6 +31,15 @@ pub const Config = struct {
     models: []const []const u8 = &.{default_model},
     /// 单次 turn 内最大的模型请求次数（防止无限循环）。
     max_iters: u32 = 8,
+    /// 模型上下文窗口（token）。压缩阈值按占它的百分比触发；
+    /// 必须与实际部署模型的窗口一致（不同模型各不相同）。
+    context_window_tokens: usize = 128_000,
+    /// 五阶段压缩阈值（窗口占比，harness-rs 默认值），必须严格递增且 ∈ (0,1]。
+    context_ratio_reduce: f32 = 0.60,
+    context_ratio_snip: f32 = 0.70,
+    context_ratio_microcompact: f32 = 0.80,
+    context_ratio_collapse: f32 = 0.90,
+    context_ratio_auto_compact: f32 = 0.95,
 
     /// 当前使用的模型名（单渠道多模型：取 models[0]）。
     /// 列表为空或首项为空时返回 null，由调用方报错，避免静默使用空模型名。
@@ -40,11 +50,45 @@ pub const Config = struct {
     }
 
     /// 非空校验：空 base_url / api_key_env 会在运行时变成难以理解的错误。
+    /// 压缩阈值必须是 (0,1] 内的严格递增序列，否则阶段顺序失去意义。
     pub fn validate(self: Config) !void {
-        if (self.base_url.len == 0) return error.InvalidConfig;
-        if (self.api_key_env.len == 0) return error.InvalidConfig;
+        if (self.base_url.len == 0) return invalid("base_url 不能为空");
+        if (self.api_key_env.len == 0) return invalid("api_key_env 不能为空");
+        if (self.context_window_tokens == 0) return invalid("context_window_tokens 必须 > 0");
+
+        const ratio_fields = [_]RatioField{
+            .{ .name = "context_ratio_reduce", .value = self.context_ratio_reduce },
+            .{ .name = "context_ratio_snip", .value = self.context_ratio_snip },
+            .{ .name = "context_ratio_microcompact", .value = self.context_ratio_microcompact },
+            .{ .name = "context_ratio_collapse", .value = self.context_ratio_collapse },
+            .{ .name = "context_ratio_auto_compact", .value = self.context_ratio_auto_compact },
+        };
+        var previous: f32 = 0;
+        for (ratio_fields) |field| {
+            if (!(field.value > 0 and field.value <= 1)) {
+                if (!builtin.is_test) std.debug.print("配置校验失败：{s}={d} 必须在 (0,1] 内\n", .{ field.name, field.value });
+                return error.InvalidConfig;
+            }
+            if (field.value <= previous) {
+                if (!builtin.is_test) std.debug.print("配置校验失败：{s}={d} 必须严格大于上一档阈值\n", .{ field.name, field.value });
+                return error.InvalidConfig;
+            }
+            previous = field.value;
+        }
     }
 };
+
+/// 校验用的「阈值字段名 + 值」对（文件作用域，避免函数内匿名类型）。
+const RatioField = struct {
+    name: []const u8,
+    value: f32,
+};
+
+/// validate 的统一失败出口：测试里静默，生产里打印具体原因。
+fn invalid(comptime reason: []const u8) error{InvalidConfig} {
+    if (!builtin.is_test) std.debug.print("配置校验失败：{s}\n", .{reason});
+    return error.InvalidConfig;
+}
 
 /// 单层的贡献：只有该层设置的字段才非空。
 pub const Partial = struct {
@@ -52,10 +96,27 @@ pub const Partial = struct {
     api_key_env: ?[]const u8 = null,
     models: ?[]const []const u8 = null,
     max_iters: ?u32 = null,
+    context_window_tokens: ?usize = null,
+    context_ratio_reduce: ?f32 = null,
+    context_ratio_snip: ?f32 = null,
+    context_ratio_microcompact: ?f32 = null,
+    context_ratio_collapse: ?f32 = null,
+    context_ratio_auto_compact: ?f32 = null,
 };
 
 /// 配置字段标识。
-pub const Field = enum { base_url, api_key_env, models, max_iters };
+pub const Field = enum {
+    base_url,
+    api_key_env,
+    models,
+    max_iters,
+    context_window_tokens,
+    context_ratio_reduce,
+    context_ratio_snip,
+    context_ratio_microcompact,
+    context_ratio_collapse,
+    context_ratio_auto_compact,
+};
 
 /// 字段绑定：一个配置字段对应的环境变量名与命令行标志
 /// （留空表示该层不支持此字段）。env 层与 arg 层共用这张表。
@@ -71,6 +132,12 @@ pub const registry = [_]FieldBinding{
     .{ .field = .base_url, .env_var = env.base_url, .cli_flag = arg.base_url },
     .{ .field = .api_key_env, .env_var = env.api_key_env, .cli_flag = arg.api_key_env },
     .{ .field = .max_iters, .env_var = env.max_iters, .cli_flag = arg.max_iters },
+    .{ .field = .context_window_tokens, .env_var = env.context_window_tokens, .cli_flag = arg.context_window_tokens },
+    .{ .field = .context_ratio_reduce, .env_var = env.context_ratio_reduce, .cli_flag = arg.context_ratio_reduce },
+    .{ .field = .context_ratio_snip, .env_var = env.context_ratio_snip, .cli_flag = arg.context_ratio_snip },
+    .{ .field = .context_ratio_microcompact, .env_var = env.context_ratio_microcompact, .cli_flag = arg.context_ratio_microcompact },
+    .{ .field = .context_ratio_collapse, .env_var = env.context_ratio_collapse, .cli_flag = arg.context_ratio_collapse },
+    .{ .field = .context_ratio_auto_compact, .env_var = env.context_ratio_auto_compact, .cli_flag = arg.context_ratio_auto_compact },
     .{ .field = .models },
 };
 
@@ -93,6 +160,12 @@ fn overwrite(base: *Config, partial: Partial) void {
     if (partial.api_key_env) |v| base.api_key_env = v;
     if (partial.models) |v| base.models = v;
     if (partial.max_iters) |v| base.max_iters = v;
+    if (partial.context_window_tokens) |v| base.context_window_tokens = v;
+    if (partial.context_ratio_reduce) |v| base.context_ratio_reduce = v;
+    if (partial.context_ratio_snip) |v| base.context_ratio_snip = v;
+    if (partial.context_ratio_microcompact) |v| base.context_ratio_microcompact = v;
+    if (partial.context_ratio_collapse) |v| base.context_ratio_collapse = v;
+    if (partial.context_ratio_auto_compact) |v| base.context_ratio_auto_compact = v;
 }
 
 // ---- 测试 ----
@@ -323,4 +396,54 @@ test "config.zon.example 是合法 ZON" {
     try std.testing.expectEqualStrings("https://api.openai.com/v1", partial.base_url.?);
     try std.testing.expectEqual(@as(?u32, 8), partial.max_iters);
     try std.testing.expectEqual(@as(usize, 2), partial.models.?.len);
+}
+
+test "压缩配置：env 层覆盖窗口与阈值比例" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const environ = try makeEnviron(a, &.{
+        "KYMIDO_CONTEXT_WINDOW=64000",
+        "KYMIDO_CONTEXT_RATIO_REDUCE=0.65",
+        "KYMIDO_CONTEXT_RATIO_SNIP=0.70",
+    });
+    const cfg = try load(a, std.testing.io, environ, try makeArgs(a, &.{}));
+
+    try std.testing.expectEqual(@as(usize, 64_000), cfg.context_window_tokens);
+    try std.testing.expectEqual(@as(f32, 0.65), cfg.context_ratio_reduce);
+    try std.testing.expectEqual(@as(f32, 0.70), cfg.context_ratio_snip);
+}
+
+test "校验：压缩阈值必须严格递增且在 (0,1]" {
+    // snip(0.55) 小于 reduce(0.60)：顺序错乱，拒绝。
+    try std.testing.expectError(error.InvalidConfig, (Config{ .context_ratio_snip = 0.55 }).validate());
+    // 超出 1 也拒绝。
+    try std.testing.expectError(error.InvalidConfig, (Config{ .context_ratio_auto_compact = 1.5 }).validate());
+    // 窗口为 0 拒绝。
+    try std.testing.expectError(error.InvalidConfig, (Config{ .context_window_tokens = 0 }).validate());
+}
+
+test "压缩配置：ZON 内联层覆盖窗口与阈值" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const environ = try makeEnviron(a, &.{
+        "KYMIDO_CONFIG_CONTENT=.{ .context_window_tokens = 64000, .context_ratio_reduce = 0.65 }",
+    });
+    const cfg = try load(a, std.testing.io, environ, try makeArgs(a, &.{}));
+
+    try std.testing.expectEqual(@as(usize, 64_000), cfg.context_window_tokens);
+    try std.testing.expectEqual(@as(f32, 0.65), cfg.context_ratio_reduce);
+}
+
+test "压缩配置：命令行层覆盖窗口与阈值" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{}), try makeArgs(a, &.{
+        "kymido", "--context-window", "32000", "--context-ratio-auto-compact", "0.97",
+    }));
+
+    try std.testing.expectEqual(@as(usize, 32_000), cfg.context_window_tokens);
+    try std.testing.expectEqual(@as(f32, 0.97), cfg.context_ratio_auto_compact);
 }
