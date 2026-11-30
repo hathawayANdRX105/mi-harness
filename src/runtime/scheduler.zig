@@ -6,12 +6,12 @@ const std = @import("std");
 const Model = @import("../model.zig").Model;
 const Tool = @import("../tool/root.zig").Tool;
 const Agent = @import("../agent.zig");
-const Storage = @import("../storage/storage.zig").Storage;
+const Storage = @import("../storage/storage.zig");
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    storage: *Storage,
+    storage: *Storage.Storage,
     model: *const Model,
     tools: []const Tool,
     max_iters: u32,
@@ -23,14 +23,14 @@ pub const Scheduler = struct {
     /// 传入；CLI 用进程 cwd（默认 "."）。不落盘：ACP 的 load 请求本来就带 cwd。
     cwds: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
 
-    pub const Error = std.mem.Allocator.Error || Storage.Error || error{
+    pub const Error = std.mem.Allocator.Error || Storage.Storage.Error || error{
         AgentExists,
         AgentNotFound,
         SessionNotFound,
         IdSpaceExhausted,
     };
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage.Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
         return .{ .allocator = allocator, .io = io, .storage = storage, .model = model, .tools = tools, .max_iters = max_iters };
     }
 
@@ -47,8 +47,11 @@ pub const Scheduler = struct {
         self.cwds.deinit(self.allocator);
     }
 
-    /// 设置会话的工作目录（工具的执行环境）。重复设置时替换旧值。
+    /// 设置会话的工作目录（工具的执行环境）并落盘。重复设置时替换旧值。
+    /// 落盘给 session/list 用：ACP 的 SessionInfo 必须带 cwd，重启后也要给得出。
+    /// 先写盘再改内存：写盘失败就整体失败，调用方看到的两者始终一致。
     pub fn setCwd(self: *Scheduler, agent_id: u64, cwd: []const u8) Error!void {
+        try self.storage.saveCwd(agent_id, cwd);
         const owned = try self.allocator.dupe(u8, cwd);
         errdefer self.allocator.free(owned);
         if (self.cwds.fetchPut(self.allocator, agent_id, owned) catch |err| switch (err) {
@@ -101,6 +104,11 @@ pub const Scheduler = struct {
         try self.restore(agent_id);
     }
 
+    /// 列出所有有落盘历史的会话（升序），附各自落盘的 cwd。给 UI 的会话列表用。
+    /// 只能在主线程调用（Dir.iterate 游标共享 + 要求 .iterate=true 的目录）。
+    pub fn listSessions(self: *Scheduler, allocator: std.mem.Allocator) Error![]Storage.SessionInfo {
+        return self.storage.listSessions(allocator);
+    }
     /// 新建一个空 Agent 并注册，返回它的 id。
     /// 跳过已注册或已有历史文件的 id，避免新会话与旧历史共用编号。
     pub fn create(self: *Scheduler) Error!u64 {
@@ -151,7 +159,7 @@ fn unusedRequest(context: *anyopaque, allocator: std.mem.Allocator, request: Mod
 test "create：跳过已注册和已有历史的 id" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var storage = Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+    var storage = Storage.Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
 
     // agent 1 已有历史文件，agent 2 已被注册，所以新会话从 3 开始。
     const records = [_]Agent.Record{

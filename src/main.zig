@@ -76,7 +76,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.debug.print("create data dir {s} failed: {s}\n", .{ data_dir, @errorName(err) });
         return err;
     };
-    const dir = try std.Io.Dir.cwd().openDir(io, data_dir, .{});
+    // iterate：session/list 要扫目录列会话。
+    const dir = try std.Io.Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
     defer dir.close(io);
     var storage = Storage{ .io = io, .allocator = gpa_allocator, .dir = dir };
 

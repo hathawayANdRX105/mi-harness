@@ -198,8 +198,8 @@ test "live：一个完整 turn，模型调用 read 读文件" {
     var live = try requireLive();
     defer live.deinit();
 
-    // 隔离的历史目录 + 一个现成文件，供 read 工具读。
-    var tmp = std.testing.tmpDir(.{});
+    // 隔离的历史目录 + 一个现成文件，供 read 工具读。iterate：session/list 要扫目录。
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const process_cwd = try std.process.currentPathAlloc(io, std.testing.allocator);
     defer std.testing.allocator.free(process_cwd);

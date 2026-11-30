@@ -1,6 +1,6 @@
 //! 最小 ACP（Agent Client Protocol）服务端：JSON-RPC 2.0 over stdio。
 //!
-//! 支持 initialize / session/new / session/load / session/prompt / session/cancel。
+//! 支持 initialize / session/new / session/list / session/load / session/prompt / session/cancel。
 //! stdout 只允许出现协议帧；所有日志/诊断必须走 stderr。
 //!
 //! 并发模型：
@@ -36,6 +36,7 @@ pub const flag = "--acp";
 const Method = enum {
     initialize,
     @"session/new",
+    @"session/list",
     @"session/load",
     @"session/prompt",
     @"session/cancel",
@@ -345,6 +346,7 @@ pub const Server = struct {
         switch (method) {
             .initialize => try handleInitialize(out, a, id.?),
             .@"session/new" => try self.handleSessionNew(out, a, id.?, params),
+            .@"session/list" => try self.handleSessionList(out, a, id.?, params),
             .@"session/load" => try self.handleSessionLoad(out, a, id.?, params),
             .@"session/prompt" => try self.handleSessionPrompt(out, a, id.?, params),
             .@"session/cancel" => try self.handleSessionCancel(out, a, id, params),
@@ -359,6 +361,10 @@ pub const Server = struct {
 
         var caps: Json.ObjectMap = .{};
         try caps.put(a, "loadSession", .{ .bool = true });
+        // session/list：SessionInfo 的 cwd 由 setCwd 随 session/new、session/load 落盘。
+        var session_caps: Json.ObjectMap = .{};
+        try session_caps.put(a, "list", .{ .object = .{} });
+        try caps.put(a, "sessionCapabilities", .{ .object = session_caps });
         try caps.put(a, "promptCapabilities", .{ .object = prompt_caps });
 
         var info: Json.ObjectMap = .{};
@@ -405,6 +411,39 @@ pub const Server = struct {
 
         var result: Json.ObjectMap = .{};
         try result.put(a, "sessionId", .{ .string = session_id });
+        try sendResult(out, a, id, .{ .object = result });
+    }
+
+    /// 列出所有有落盘历史的会话。本进程没加载过的一样列出：数据来自存储目录，
+    /// 客户端拿到后可以用 session/load 挂载。可选 `cwd` 参数按工作目录过滤。
+    /// ACP SessionInfo 必填 sessionId + cwd；cwd 没落过盘的会话跳过（CLI 会话、
+    /// 老版本会话），跳过时打 stderr 便于发现。
+    fn handleSessionList(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const filter = stringParam(params, "cwd");
+        const sessions = scheduler.listSessions(a) catch |err| return fail(out, a, id, err);
+
+        var listed: Json.Array = .init(a);
+        for (sessions) |session| {
+            const cwd = session.cwd orelse {
+                std.debug.print("acp: 会话 {d} 没有记录 cwd，session/list 跳过\n", .{session.id});
+                continue;
+            };
+            if (filter) |f| {
+                if (!std.mem.eql(u8, f, cwd)) continue;
+            }
+            var entry: Json.ObjectMap = .{};
+            const session_id = std.fmt.allocPrint(a, "{d}", .{session.id}) catch return oomError(out, a, id);
+            entry.put(a, "sessionId", .{ .string = session_id }) catch return oomError(out, a, id);
+            entry.put(a, "cwd", .{ .string = cwd }) catch return oomError(out, a, id);
+            listed.append(.{ .object = entry }) catch return oomError(out, a, id);
+        }
+
+        var result: Json.ObjectMap = .{};
+        result.put(a, "sessions", .{ .array = listed }) catch return oomError(out, a, id);
         try sendResult(out, a, id, .{ .object = result });
     }
 
@@ -722,6 +761,11 @@ fn fail(out: Out, a: std.mem.Allocator, id: Value, err: anyerror) !void {
     try sendError(out, a, id, -32603, errorMessage(err));
 }
 
+/// 构造响应过程中 OOM：与 session/new 等其他 handler 一致，回 -32603 而不是让请求悬空。
+fn oomError(out: Out, a: std.mem.Allocator, id: Value) !void {
+    try sendError(out, a, id, -32603, "out of memory");
+}
+
 fn errorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.SessionNotFound => "session not found",
@@ -827,7 +871,8 @@ const Fixture = struct {
     }
 
     fn initWith(self: *Fixture, fake: FakeModel, max_iters: u32) !void {
-        self.tmp = std.testing.tmpDir(.{});
+        // iterate：session/list 要扫目录。
+        self.tmp = std.testing.tmpDir(.{ .iterate = true });
         self.storage = .{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = self.tmp.dir };
         self.fake = fake;
         self.model = .{ .context = &self.fake, .request_fn = FakeModel.request };
@@ -1008,6 +1053,73 @@ test "session/load 回放历史文本" {
     try std.testing.expectEqualStrings("user_message_chunk", kinds.items[0]);
     try std.testing.expectEqualStrings("agent_message_chunk", kinds.items[1]);
     try std.testing.expect(saw_result);
+}
+
+test "session/list：返回 sessionId + cwd，支持 cwd 过滤与能力声明" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // initialize 必须声明 sessionCapabilities.list，否则合规客户端不会调 session/list。
+    const init_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer std.testing.allocator.free(init_out);
+    const init_parsed = try expectJson(init_out, a);
+    const session_caps = init_parsed.object.get("result").?.object.get("agentCapabilities").?.object.get("sessionCapabilities").?.object;
+    try std.testing.expect(session_caps.get("list") != null);
+
+    // 两个会话各自落盘历史与 cwd。
+    const records = [_]Agent.Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+    };
+    try f.storage.appendTurn(3, &records);
+    try f.storage.appendTurn(5, &records);
+    try f.scheduler.setCwd(3, "/tmp/alpha");
+    try f.scheduler.setCwd(5, "/tmp/beta");
+
+    // 不过滤：两个都列，升序，且都是 SessionInfo 必填的 sessionId + cwd。
+    const out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\"}");
+    defer std.testing.allocator.free(out);
+    const parsed = try expectJson(out, a);
+    const listed = parsed.object.get("result").?.object.get("sessions").?.array;
+    try std.testing.expectEqual(@as(usize, 2), listed.items.len);
+    try std.testing.expectEqualStrings("3", listed.items[0].object.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("/tmp/alpha", listed.items[0].object.get("cwd").?.string);
+    try std.testing.expectEqualStrings("5", listed.items[1].object.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("/tmp/beta", listed.items[1].object.get("cwd").?.string);
+
+    // cwd 过滤：只留匹配的那个。
+    const filtered_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{\"cwd\":\"/tmp/beta\"}}");
+    defer std.testing.allocator.free(filtered_out);
+    const filtered = try expectJson(filtered_out, a);
+    const filtered_listed = filtered.object.get("result").?.object.get("sessions").?.array;
+    try std.testing.expectEqual(@as(usize, 1), filtered_listed.items.len);
+    try std.testing.expectEqualStrings("5", filtered_listed.items[0].object.get("sessionId").?.string);
+}
+
+test "session/list：cwd 未落盘的会话跳过，不进列表" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const records = [_]Agent.Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+    };
+    // 只落盘历史，没有 setCwd：cwd 无法给出，SessionInfo 不完整。
+    try f.storage.appendTurn(2, &records);
+
+    const out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/list\"}");
+    defer std.testing.allocator.free(out);
+    const parsed = try expectJson(out, a);
+    const listed = parsed.object.get("result").?.object.get("sessions").?.array;
+    try std.testing.expectEqual(@as(usize, 0), listed.items.len);
 }
 
 test "extractPrompt 合并 text 块并忽略非 text" {
