@@ -12,7 +12,10 @@
 
 pub const Model = @import("model.zig").Model;
 pub const OpenAiModel = @import("model.zig").OpenAiModel;
-pub const Agent = @import("agent.zig");
+pub const Agent = @import("runtime/agent.zig").Agent;
+pub const Record = @import("runtime/agent.zig").Record;
+pub const Part = @import("runtime/agent.zig").Part;
+pub const runtime = @import("runtime/root.zig");
 pub const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 pub const Storage = @import("storage/storage.zig").Storage;
 pub const Tool = @import("tool/root.zig").Tool;

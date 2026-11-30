@@ -8,7 +8,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+    exe_module.linkSystemLibrary("sqlite3", .{});
     const exe = b.addExecutable(.{ .name = "kymido", .root_module = exe_module });
     b.installArtifact(exe);
 
@@ -21,7 +23,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
+        .link_libc = true,
     });
+    test_module.linkSystemLibrary("sqlite3", .{});
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
 
@@ -32,12 +36,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
+        .link_libc = true,
     });
+    lib_module.linkSystemLibrary("sqlite3", .{});
     const live_module = b.createModule(.{
         .root_source_file = b.path("tests/live.zig"),
         .target = b.graph.host,
         .optimize = optimize,
+        .link_libc = true,
     });
+    live_module.linkSystemLibrary("sqlite3", .{});
     live_module.addImport("kymido", lib_module);
     const live_tests = b.addTest(.{ .root_module = live_module });
     const run_live_tests = b.addRunArtifact(live_tests);

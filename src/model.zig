@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Tool = @import("tool/root.zig").Tool;
-const Agent = @import("agent.zig");
+const Record = @import("runtime/agent.zig").Record;
 const Context = @import("context/root.zig");
 
 const Json = std.json;
@@ -31,7 +31,7 @@ pub const Model = struct {
     };
 
     pub const Request = struct {
-        history: []const Agent.Record,
+        history: []const Record,
         system: []const u8,
         tools: []const Tool,
         /// 可选：边收边通知增量。为 null 时行为与非流式完全一致。
@@ -400,7 +400,7 @@ const Accumulator = struct {
 /// 同一次 assistant 响应里的 content 与多个 tool_calls 必须合成一条消息，
 /// 否则并行工具调用回放不符合协议。单独的 reasoning 记录不回传。
 /// 压缩：检查点边界之前的记录不发；S1/S2 在这层改写旧工具输出（records 不动）。
-fn appendHistory(allocator: std.mem.Allocator, messages: *Json.Array, history: []const Agent.Record, options: Context.Options) !void {
+fn appendHistory(allocator: std.mem.Allocator, messages: *Json.Array, history: []const Record, options: Context.Options) !void {
     try Context.addSummaryPrefix(allocator, messages, history);
     const plan = Context.viewPlan(history, options);
     const boundary = Context.summaryBoundary(history);
@@ -776,7 +776,7 @@ test "parseResponse：多个 tool_calls" {
 }
 
 test "历史回放：content 与多个 tool_calls 合并成一条 assistant 消息" {
-    const records = [_]Agent.Record{
+    const records = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
         .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .assistant = "plan" } },
         .{ .id = 3, .parent_id = 2, .turn_id = 1, .part = .{ .tool_call = .{ .id = "c1", .name = "f", .arguments = "{}" } } },

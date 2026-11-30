@@ -1,6 +1,6 @@
 //! 上下文压缩模块入口：只做阶梯编排与对外重导出。
 //!
-//! 分层（harness-rs 五阶段，`_sN` 后缀是阶段编号）：
+//! 分层（五阶段压缩，`_sN` 后缀是阶段编号）：
 //! - `stage0_budget.zig`        策略层：Options/Thresholds、token 估算、占比、阶段判定
 //! - `stage0_checkpoint.zig`    数据层：检查点边界、turn 切点、历史渲染
 //! - `stage0_view.zig`          视图层：摘要消息前缀、S1/S2 发送改写入口
@@ -14,7 +14,10 @@
 //! S3~S5 只追加检查点记录（`Part.summary`），不删除任何历史。
 
 const std = @import("std");
-const Agent = @import("../agent.zig");
+const Agent = @import("../runtime/agent.zig").Agent;
+const Record = @import("../runtime/agent.zig").Record;
+const Summary = @import("../runtime/agent.zig").Summary;
+const Control = @import("../runtime/agent.zig").Control;
 const Model = @import("../model.zig").Model;
 const budget = @import("stage0_budget.zig");
 const view = @import("stage0_view.zig");
@@ -34,7 +37,7 @@ pub const viewToolResult = view.viewToolResult;
 
 /// turn 边界调用：按窗口占比逐级升级 S3→S4→S5，写入检查点。
 ///
-/// 阶梯语义（harness-rs）：用 `budget.requiredStages` 把当前占比映射成阶段
+/// 阶梯语义：用 `budget.requiredStages` 把当前占比映射成阶段
 /// 序列，按序执行；每成功写入一条检查点就重估占比并重新取序列，跌破阈值的
 /// 更高阶段自然跳过。S1/S2 是发送视图，由 `viewPlan` 在消息组装时按同一
 /// 占比决定，不在本函数内执行（见 requiredStages 里的空分支注释）。
@@ -52,11 +55,11 @@ pub const viewToolResult = view.viewToolResult;
 pub fn compactIfNeeded(
     allocator: std.mem.Allocator,
     model: *const Model,
-    agent: *Agent.Agent,
+    agent: *Agent,
     turn_id: u64,
     incoming_tokens: usize,
     options: Options,
-    control: Agent.Control,
+    control: Control,
 ) (std.mem.Allocator.Error || Model.CallError)!bool {
     var compacted = false;
     var ratio = ratioWithIncoming(agent.records.items, incoming_tokens, options);
@@ -110,13 +113,13 @@ pub fn compactIfNeeded(
 }
 
 /// 触发用占比：可见历史 + 待发送 input。input 不进入切点计算。
-fn ratioWithIncoming(history: []const Agent.Record, incoming_tokens: usize, options: Options) f32 {
+fn ratioWithIncoming(history: []const Record, incoming_tokens: usize, options: Options) f32 {
     if (options.window_tokens == 0) return 0;
     const used = budget.estimateVisibleTokens(history) + incoming_tokens;
     return @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(options.window_tokens));
 }
 
-fn appendSummary(allocator: std.mem.Allocator, agent: *Agent.Agent, turn_id: u64, summary: Agent.Summary) std.mem.Allocator.Error!void {
+fn appendSummary(allocator: std.mem.Allocator, agent: *Agent, turn_id: u64, summary: Summary) std.mem.Allocator.Error!void {
     defer allocator.free(summary.text);
     try agent.append(turn_id, .{ .summary = summary });
 }
@@ -150,7 +153,7 @@ test "compactIfNeeded：超阈值写入 S3 检查点" {
     var turn_buffer: [1_000]u8 = undefined;
     @memset(turn_buffer[0..], 'x');
 
-    var agent = Agent.Agent{ .id = 1, .allocator = std.testing.allocator };
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
     var turn: u64 = 1;
@@ -172,7 +175,7 @@ test "compactIfNeeded：超阈值写入 S3 检查点" {
 }
 
 test "compactIfNeeded：未超阈值直接返回，不写记录" {
-    var agent = Agent.Agent{ .id = 1, .allocator = std.testing.allocator };
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
     try agent.append(1, .{ .input = "短对话" });
     try agent.append(1, .{ .assistant = "好" });
@@ -195,7 +198,7 @@ test "compactIfNeeded：待发送 input 也计入触发占比" {
     var input_buffer: [3_200]u8 = undefined;
     @memset(input_buffer[0..], 'i');
 
-    var agent = Agent.Agent{ .id = 1, .allocator = std.testing.allocator };
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
     try agent.append(1, .{ .input = history_text });
     try agent.append(1, .{ .assistant = "ok" });
@@ -218,7 +221,7 @@ test "compactIfNeeded：incoming 单独超阈值时阶梯有界，不无限调�
     var counting = CountingModel{};
     const model = Model{ .context = &counting, .request_fn = CountingModel.request };
 
-    var agent = Agent.Agent{ .id = 1, .allocator = std.testing.allocator };
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
     try agent.append(1, .{ .input = "t1" });
     try agent.append(1, .{ .assistant = "a1" });

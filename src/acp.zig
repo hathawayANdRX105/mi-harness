@@ -19,7 +19,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const Agent = @import("agent.zig");
+const Record = @import("runtime/agent.zig").Record;
+const ToolEvent = @import("runtime/agent.zig").ToolEvent;
 const Model = @import("model.zig").Model;
 const Tool = @import("tool/root.zig").Tool;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
@@ -122,7 +123,7 @@ const SessionObserver = struct {
         self.out.flush() catch return;
     }
 
-    fn onToolEvent(context: *anyopaque, event: Agent.ToolEvent) void {
+    fn onToolEvent(context: *anyopaque, event: ToolEvent) void {
         const self: *SessionObserver = @ptrCast(@alignCast(context));
         switch (event) {
             .call => |call| self.toolCall(call) catch return,
@@ -395,7 +396,7 @@ pub const Server = struct {
 
         // 新会话的 id 由调度层分配：跳过已占用的编号，避免和旧历史冲突。
         const agent_id = scheduler.create() catch |err| return fail(out, a, id, err);
-        // cwd 是工具的执行环境，客户端每次请求都会给，不落盘。
+        // cwd 是工具的执行环境，并由 setCwd 持久化给 session/list。
         scheduler.setCwd(agent_id, cwd) catch |err| return fail(out, a, id, err);
         const session_id = std.fmt.allocPrint(self.allocator, "{d}", .{agent_id}) catch {
             try sendError(out, a, id, -32603, "out of memory");
@@ -414,10 +415,8 @@ pub const Server = struct {
         try sendResult(out, a, id, .{ .object = result });
     }
 
-    /// 列出所有有落盘历史的会话。本进程没加载过的一样列出：数据来自存储目录，
-    /// 客户端拿到后可以用 session/load 挂载。可选 `cwd` 参数按工作目录过滤。
-    /// ACP SessionInfo 必填 sessionId + cwd；cwd 没落过盘的会话跳过（CLI 会话、
-    /// 老版本会话），跳过时打 stderr 便于发现。
+    /// 列出所有有落盘历史且有 cwd 的会话。可选 `cwd` 参数按工作目录过滤。
+    /// Storage 已过滤空 cwd；ACP SessionInfo 必填 sessionId + cwd。
     fn handleSessionList(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
         const scheduler = self.scheduler orelse {
             try sendError(out, a, id, -32603, "scheduler not configured");
@@ -428,10 +427,7 @@ pub const Server = struct {
 
         var listed: Json.Array = .init(a);
         for (sessions) |session| {
-            const cwd = session.cwd orelse {
-                std.debug.print("acp: 会话 {d} 没有记录 cwd，session/list 跳过\n", .{session.id});
-                continue;
-            };
+            const cwd = session.cwd;
             if (filter) |f| {
                 if (!std.mem.eql(u8, f, cwd)) continue;
             }
@@ -474,7 +470,7 @@ pub const Server = struct {
                 return;
             };
             // 必须真的存在历史；否则「加载」会静默变成新建，还会为客户端指定的
-            // 任意 id 创建历史文件。
+            // 任意 id 创建历史记录。
             scheduler.restoreExisting(parsed_id) catch |err| switch (err) {
                 error.SessionNotFound => {
                     try sendError(out, a, id, -32602, "session/load: unknown sessionId");
@@ -664,7 +660,7 @@ fn turnWorker(turn: *RunningTurn) void {
 }
 
 /// 历史回放：目前只重建文本（输入 / 回答 / 思维链），工具调用不重建 UI。
-fn replayHistory(out: Out, a: std.mem.Allocator, session_id: []const u8, records: []const Agent.Record) !void {
+fn replayHistory(out: Out, a: std.mem.Allocator, session_id: []const u8, records: []const Record) !void {
     for (records) |record| {
         switch (record.part) {
             .input => |text| try sendContentUpdate(out, a, session_id, "user_message_chunk", text),
@@ -774,7 +770,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.OutOfMemory => "out of memory",
         error.InvalidHistory => "session history is corrupted",
         error.HistoryConflict => "session history changed underneath us",
-        error.OpenFailed, error.ReadFailed, error.WriteFailed, error.LockFailed => "session storage unavailable",
+        error.DbOpenFailed, error.DbPrepareFailed, error.DbExecFailed, error.DbBusy, error.DbSchemaMismatch => "session storage unavailable",
         else => "internal error",
     };
 }
@@ -871,9 +867,10 @@ const Fixture = struct {
     }
 
     fn initWith(self: *Fixture, fake: FakeModel, max_iters: u32) !void {
-        // iterate：session/list 要扫目录。
-        self.tmp = std.testing.tmpDir(.{ .iterate = true });
-        self.storage = .{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = self.tmp.dir };
+        self.tmp = std.testing.tmpDir(.{});
+        const db_path = try std.fs.path.resolve(std.testing.allocator, &.{ std.testing.TmpDir.parent_dir_path, self.tmp.sub_path[0..], "sessions.db" });
+        defer std.testing.allocator.free(db_path);
+        self.storage = try Storage.open(std.testing.allocator, std.testing.io, db_path);
         self.fake = fake;
         self.model = .{ .context = &self.fake, .request_fn = FakeModel.request };
         self.scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &self.storage, &self.model, &test_tools, max_iters);
@@ -883,20 +880,26 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.server.deinit();
         self.scheduler.deinit();
+        self.storage.deinit();
         self.tmp.cleanup();
     }
 
     /// 发一行请求，返回 stdout 里的完整输出。
     /// prompt 会起 worker 线程，这里等它跑完再返回，保持测试同步语义。
     fn call(self: *Fixture, line: []const u8) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        errdefer out.deinit();
-        const o = Out{ .writer = &out.writer, .mutex = &self.server.write_mutex, .io = self.server.io };
-        try self.server.handleLine(line, o);
-        self.server.joinAll();
-        return out.toOwnedSlice();
+        return callOn(&self.server, line);
     }
 };
+
+/// 对任意 Server 发一行请求；prompt 会起 worker，这里等它跑完再返回。
+fn callOn(server: *Server, line: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer out.deinit();
+    const o = Out{ .writer = &out.writer, .mutex = &server.write_mutex, .io = server.io };
+    try server.handleLine(line, o);
+    server.joinAll();
+    return out.toOwnedSlice();
+}
 
 fn expectJson(out: []const u8, a: std.mem.Allocator) !Value {
     return Json.parseFromSliceLeaky(Value, a, out, .{});
@@ -1020,7 +1023,7 @@ test "session/load 回放历史文本" {
     try f.init();
     defer f.deinit();
 
-    const records = [_]Agent.Record{
+    const records = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
         .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .assistant = "hello" } },
     };
@@ -1072,7 +1075,7 @@ test "session/list：返回 sessionId + cwd，支持 cwd 过滤与能力声明" 
     try std.testing.expect(session_caps.get("list") != null);
 
     // 两个会话各自落盘历史与 cwd。
-    const records = [_]Agent.Record{
+    const records = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
     };
     try f.storage.appendTurn(3, &records);
@@ -1109,7 +1112,7 @@ test "session/list：cwd 未落盘的会话跳过，不进列表" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const records = [_]Agent.Record{
+    const records = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
     };
     // 只落盘历史，没有 setCwd：cwd 无法给出，SessionInfo 不完整。
@@ -1193,12 +1196,81 @@ test "session/prompt：工具调用实时发 tool_call 与 tool_call_update 帧"
 
     // 最后一帧是 stopReason end_turn
     try std.testing.expect(std.mem.indexOf(u8, out, "\"stopReason\":\"end_turn\"") != null);
+
+    // 落库粒度：input -> tool_call -> tool_result -> assistant -> turn_end。
+    const persisted = try f.storage.loadHistory(1, a);
+    var part_kinds: std.ArrayList([]const u8) = .empty;
+    for (persisted) |record| {
+        try part_kinds.append(a, @tagName(std.meta.activeTag(record.part)));
+    }
+    try std.testing.expectEqual(@as(usize, 5), part_kinds.items.len);
+    try std.testing.expectEqualStrings("input", part_kinds.items[0]);
+    try std.testing.expectEqualStrings("tool_call", part_kinds.items[1]);
+    try std.testing.expectEqualStrings("tool_result", part_kinds.items[2]);
+    try std.testing.expectEqualStrings("assistant", part_kinds.items[3]);
+    try std.testing.expectEqualStrings("turn_end", part_kinds.items[4]);
+}
+
+test "session/prompt：两轮会话落库，session/load 按顺序回放" {
+    var f: Fixture = undefined;
+    try f.initWith(.{ .responses = &.{ .{ .text = "first" }, .{ .text = "second" } } }, 2);
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(new_out);
+    const session_id = (try expectJson(new_out, a)).object.get("result").?.object.get("sessionId").?.string;
+
+    for ([_][]const u8{ "one", "two" }, 2..) |text, id| {
+        const prompt = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}", .{ id, session_id, text });
+        const out = try f.call(prompt);
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"stopReason\":\"end_turn\"") != null);
+    }
+
+    const persisted = try f.storage.loadHistory(1, a);
+    try std.testing.expectEqual(@as(usize, 6), persisted.len);
+    try std.testing.expectEqualStrings("one", persisted[0].part.input);
+    try std.testing.expectEqualStrings("first", persisted[1].part.assistant);
+    try std.testing.expectEqual(@as(u64, 1), persisted[0].turn_id);
+    try std.testing.expectEqualStrings("two", persisted[3].part.input);
+    try std.testing.expectEqualStrings("second", persisted[4].part.assistant);
+    try std.testing.expectEqual(@as(u64, 2), persisted[3].turn_id);
+
+    // 新 Server 模拟客户端重连：同一 scheduler/storage，但 sessions map 为空。
+    var server2 = Server.init(std.testing.allocator, std.testing.io, &f.scheduler);
+    defer server2.deinit();
+
+    const load_out = try callOn(&server2, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"1\",\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(load_out);
+
+    var kinds: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, load_out, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try expectJson(line, a);
+        if (parsed.object.get("params")) |params| {
+            const update = params.object.get("update").?;
+            try kinds.append(a, update.object.get("sessionUpdate").?.string);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), kinds.items.len);
+    try std.testing.expectEqualStrings("user_message_chunk", kinds.items[0]);
+    try std.testing.expectEqualStrings("agent_message_chunk", kinds.items[1]);
+    try std.testing.expectEqualStrings("user_message_chunk", kinds.items[2]);
+    try std.testing.expectEqualStrings("agent_message_chunk", kinds.items[3]);
 }
 
 /// 阻塞型模型替身：第一个请求会一直等 cancel 标志置位，模拟在途的长请求。
 const HangingModel = struct {
+    started: std.atomic.Value(bool) = .init(false),
+
     fn request(context: *anyopaque, allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
-        _ = context;
+        const self: *HangingModel = @ptrCast(@alignCast(context));
+        self.started.store(true, .release);
         if (value.cancel) |cancel_flag| {
             var spins: usize = 0;
             while (!cancel_flag.load(.acquire)) : (spins += 1) {
@@ -1236,6 +1308,9 @@ test "session/cancel：在途 turn 以 cancelled 收尾" {
     const prompt = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"go\"}}]}}}}", .{session_id});
     try f.server.handleLine(prompt, o);
 
+    // 等 worker 真正进入模型请求：此时 input 已经追加，cancel 必然留下 turn_end。
+    while (!hanging.started.load(.acquire)) std.Thread.yield() catch {};
+
     const cancel = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/cancel\",\"params\":{{\"sessionId\":\"{s}\"}}}}", .{session_id});
     var cancel_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer cancel_out.deinit();
@@ -1251,6 +1326,13 @@ test "session/cancel：在途 turn 以 cancelled 收尾" {
     // turn 以 cancelled 收尾；历史里也有一条 turn_end(cancelled)
     try std.testing.expect(std.mem.indexOf(u8, out, "\"stopReason\":\"cancelled\"") != null);
     try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+
+    const persisted = try f.storage.loadHistory(1, a);
+    try std.testing.expect(persisted.len >= 2);
+    switch (persisted[persisted.len - 1].part.turn_end) {
+        .cancelled => {},
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "turn 已完成但 reap 未跑时，下一个 prompt 不被僵尸条目挡住" {

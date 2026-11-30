@@ -1,10 +1,12 @@
-//! Stage 4: ContextCollapse（harness-rs >90%）——文件读取折叠成清单（零模型）。
+//! Stage 4: ContextCollapse（>90%）——文件读取折叠成清单（零模型）。
 //!
 //! 扫描可见历史里的 read 调用与结果，按路径去重，生成一份「文件清单 +
 //! 关键摘录」检查点；确定性输出（同输入同文本），方便测试与 diff。
 
 const std = @import("std");
-const Agent = @import("../agent.zig");
+const Record = @import("../runtime/agent.zig").Record;
+const Part = @import("../runtime/agent.zig").Part;
+const Summary = @import("../runtime/agent.zig").Summary;
 const checkpoint = @import("stage0_checkpoint.zig");
 
 /// 每文件摘录的字符上限。
@@ -24,7 +26,7 @@ const FileEntry = struct {
 /// S3 之后仍超 90% 时触发，此时把「除当前 turn 外」的全部可见历史折叠掉。
 /// 只收 `read`（文件清单的目的就是路径+摘录）；`failed == true` 的结果也算，
 /// 因为「读失败」本身是恢复工作所需的事实。
-pub fn collapse(allocator: std.mem.Allocator, history: []const Agent.Record) std.mem.Allocator.Error!?Agent.Summary {
+pub fn collapse(allocator: std.mem.Allocator, history: []const Record) std.mem.Allocator.Error!?Summary {
     const from = checkpoint.visibleStart(history);
     const to = history.len;
     if (from >= to) return null;
@@ -131,12 +133,12 @@ fn excerptOf(allocator: std.mem.Allocator, output: []const u8) std.mem.Allocator
 
 // ---- 测试 ----
 
-fn testRecord(id: u64, part: Agent.Part) Agent.Record {
+fn testRecord(id: u64, part: Part) Record {
     return .{ .id = id, .parent_id = if (id == 0) null else id - 1, .turn_id = 1, .part = part };
 }
 
 test "collapse：按路径去重，重复读取更新字节数" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } }),
         testRecord(2, .{ .tool_result = .{ .call_id = "c1", .output = "content a v1", .failed = false } }),
         testRecord(3, .{ .tool_call = .{ .id = "c2", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } }),
@@ -157,15 +159,15 @@ test "collapse：按路径去重，重复读取更新字节数" {
 }
 
 test "collapse：没有 read 记录返回 null" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "hi" }),
         testRecord(2, .{ .assistant = "hello" }),
     };
-    try std.testing.expectEqual(@as(?Agent.Summary, null), try collapse(std.testing.allocator, &history));
+    try std.testing.expectEqual(@as(?Summary, null), try collapse(std.testing.allocator, &history));
 }
 
 test "collapse：确定性输出" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"x\"}" } }),
         testRecord(2, .{ .tool_result = .{ .call_id = "c1", .output = "xx", .failed = false } }),
     };
@@ -177,7 +179,7 @@ test "collapse：确定性输出" {
 }
 
 test "collapse：保留前序检查点的摘要文本" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "旧内容" }),
         testRecord(2, .{ .summary = .{ .until = 1, .text = "关键事实 ORANGE-42" } }),
         testRecord(3, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } }),
@@ -195,7 +197,7 @@ test "collapse：保留前序检查点的摘要文本" {
 }
 
 test "collapse：任意分配点 OOM 不崩溃、不泄漏" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } }),
         testRecord(2, .{ .tool_result = .{ .call_id = "c1", .output = "aaaa", .failed = false } }),
         testRecord(3, .{ .tool_call = .{ .id = "c2", .name = "read", .arguments = "{\"path\":\"b.zig\"}" } }),
@@ -217,7 +219,7 @@ test "collapse：任意分配点 OOM 不崩溃、不泄漏" {
 }
 
 test "collapse：保留被折叠区间的用户指令文本" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "请把部署配置改好" }),
         testRecord(2, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } }),
         testRecord(3, .{ .tool_result = .{ .call_id = "c1", .output = "file a", .failed = false } }),

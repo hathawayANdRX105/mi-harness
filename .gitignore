@@ -1,6 +1,8 @@
 .zig-cache/
 zig-out/
 agent-*.jsonl
+sessions.db
+sessions.db-*
 agent-*.lock
 agent-*.jsonl.tmp
 .codegraph/

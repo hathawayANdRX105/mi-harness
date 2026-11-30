@@ -34,7 +34,7 @@ pub const Config = struct {
     /// 模型上下文窗口（token）。压缩阈值按占它的百分比触发；
     /// 必须与实际部署模型的窗口一致（不同模型各不相同）。
     context_window_tokens: usize = 128_000,
-    /// 五阶段压缩阈值（窗口占比，harness-rs 默认值），必须严格递增且 ∈ (0,1]。
+    /// 五阶段压缩阈值（窗口占比，默认值），必须严格递增且 ∈ (0,1]。
     context_ratio_reduce: f32 = 0.60,
     context_ratio_snip: f32 = 0.70,
     context_ratio_microcompact: f32 = 0.80,

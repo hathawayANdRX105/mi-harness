@@ -1,11 +1,12 @@
 //! Stage 0 策略层：窗口预算、token 粗估、窗口占比与阶段判定。
 //!
-//! 阈值集中在 `Thresholds` 一个结构体里（harness-rs 原版是 `required_stages`
+//! 阈值集中在 `Thresholds` 一个结构体里（早期实现把阈值写在 `required_stages`
 //! 里的内联字面量；这里收拢成单一事实源），阶段实现只消费 `Options`。
 //! 没有 tokenizer，先用「字符数 ÷ 4」近似；等 SSE usage 落盘后只换本文件。
 
 const std = @import("std");
-const Agent = @import("../agent.zig");
+const Record = @import("../runtime/agent.zig").Record;
+const Part = @import("../runtime/agent.zig").Part;
 const checkpoint = @import("stage0_checkpoint.zig");
 
 /// 字符数 → token 的粗估除数。
@@ -15,12 +16,12 @@ pub fn estimateTokens(text: []const u8) usize {
     return text.len / chars_per_token;
 }
 
-/// harness-rs 的五个压缩阶段，按阈值从低到高。
+/// 五个压缩阶段，按阈值从低到高。
 pub const Stage = enum { budget_reduce, snip, microcompact, context_collapse, auto_compact };
 
 pub const stage_count: usize = 5;
 
-/// 各阶段的窗口占比阈值（harness-rs CompactionStage 注释：60/70/80/90/95%）。
+/// 各阶段的窗口占比阈值（60/70/80/90/95%）。
 pub const Thresholds = struct {
     budget_reduce: f32 = 0.60,
     snip: f32 = 0.70,
@@ -73,7 +74,7 @@ pub fn requiredStages(ratio: f32, thresholds: Thresholds, out: *[stage_count]Sta
 }
 
 /// 估算可见记录的 token 数（字符/4）：检查点边界之后的内容 + 最后一条摘要。
-pub fn estimateVisibleTokens(history: []const Agent.Record) usize {
+pub fn estimateVisibleTokens(history: []const Record) usize {
     const until = if (checkpoint.lastSummary(history)) |summary| summary.until else 0;
     var total: usize = 0;
     // 发送视图只发最后一条摘要，历史里被取代的旧摘要不能重复计数。
@@ -94,14 +95,14 @@ pub fn estimateVisibleTokens(history: []const Agent.Record) usize {
 }
 
 /// 窗口占比；窗口为 0 时视为无限（返回 0，不触发压缩）。
-pub fn visibleRatio(history: []const Agent.Record, options: Options) f32 {
+pub fn visibleRatio(history: []const Record, options: Options) f32 {
     if (options.window_tokens == 0) return 0;
     const used = estimateVisibleTokens(history);
     return @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(options.window_tokens));
 }
 
 /// 按占比决定 S1/S2 是否启用。
-pub fn viewPlan(history: []const Agent.Record, options: Options) ViewPlan {
+pub fn viewPlan(history: []const Record, options: Options) ViewPlan {
     const ratio = visibleRatio(history, options);
     return .{
         .budget_reduce = ratio > options.thresholds.budget_reduce,
@@ -111,7 +112,7 @@ pub fn viewPlan(history: []const Agent.Record, options: Options) ViewPlan {
 
 // ---- 测试 ----
 
-fn testRecord(id: u64, part: Agent.Part) Agent.Record {
+fn testRecord(id: u64, part: Part) Record {
     return .{ .id = id, .parent_id = if (id == 0) null else id - 1, .turn_id = 1, .part = part };
 }
 
@@ -136,7 +137,7 @@ test "viewPlan：按占比启用 S1/S2" {
     // 4000 字符 ≈ 1000 token。
     var text_buffer: [4_000]u8 = undefined;
     @memset(text_buffer[0..], 'x');
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .assistant = &text_buffer }),
     };
     // 1000/1600 = 0.625：只启用 S1。
@@ -175,7 +176,7 @@ test "estimateVisibleTokens：跳过检查点前的记录，计入摘要" {
     var summary_text: [400]u8 = undefined;
     @memset(summary_text[0..], 'b');
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .assistant = &old_text }),
         testRecord(2, .{ .summary = .{ .until = 1, .text = &summary_text } }),
     };
@@ -191,7 +192,7 @@ test "estimateVisibleTokens：只计最后一条摘要，旧摘要不重复计�
     defer std.testing.allocator.free(second);
     @memset(second, 'b');
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "x" }),
         testRecord(2, .{ .summary = .{ .until = 1, .text = first } }),
         testRecord(3, .{ .input = "y" }),

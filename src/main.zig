@@ -16,13 +16,15 @@
 //! ACP 和 CLI 是平级的两条入口，都只调 Scheduler，不直接驱动 Agent 的循环。
 
 const std = @import("std");
-const Agent = @import("agent.zig");
-const Model = @import("model.zig");
-const Config = @import("config/root.zig");
+const StopReason = @import("runtime/agent.zig").StopReason;
+const Model = @import("model.zig").Model;
+const OpenAiModel = @import("model.zig").OpenAiModel;
+const loadConfig = @import("config/root.zig").load;
 const file = @import("config/file.zig");
 const env = @import("config/env.zig");
-const Acp = @import("acp.zig");
-const tool = @import("tool/root.zig");
+const AcpServer = @import("acp.zig").Server;
+const acp_flag = @import("acp.zig").flag;
+const tool_registry = @import("tool/root.zig").registry;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 const Storage = @import("storage/storage.zig").Storage;
 
@@ -49,7 +51,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── 2. 配置 ────────────────────────────────────────────────────
     // 优先级从低到高：内置默认 < 用户 ZON < 项目 ZON < 环境变量 < 命令行。
-    const cfg = try Config.load(allocator, io, init.environ, init.args);
+    const cfg = try loadConfig(allocator, io, init.environ, init.args);
 
     // ── 3. 模型 ────────────────────────────────────────────────────
     // 单一渠道 + 多模型；密钥只从环境变量读，不落配置文件和命令行。
@@ -61,7 +63,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.debug.print("config.models 不能为空\n", .{});
         return error.NoModels;
     };
-    var openai = Model.OpenAiModel.init(gpa_allocator, io, .{
+    var openai = OpenAiModel.init(gpa_allocator, io, .{
         .base_url = cfg.base_url,
         .api_key = api_key,
         .model = model_name,
@@ -70,21 +72,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const model = openai.model();
 
     // ── 4. 存储 ────────────────────────────────────────────────────
-    // JSONL 历史，目录是 $KYMIDO_HOME；每个 agent 一个文件。
+    // 一个 SQLite 文件存全部会话；目录是 $KYMIDO_HOME。
     const data_dir = try file.rootDir(allocator, init.environ);
     std.Io.Dir.cwd().createDirPath(io, data_dir) catch |err| {
         std.debug.print("create data dir {s} failed: {s}\n", .{ data_dir, @errorName(err) });
         return err;
     };
-    // iterate：session/list 要扫目录列会话。
-    const dir = try std.Io.Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var storage = Storage{ .io = io, .allocator = gpa_allocator, .dir = dir };
+    const db_path = try std.fs.path.join(allocator, &.{ data_dir, "sessions.db" });
+    var storage = try Storage.open(gpa_allocator, io, db_path);
+    defer storage.deinit();
 
     // ── 5. 调度 ────────────────────────────────────────────────────
     // 调度层只负责「注册 Agent / 跑一个 turn / 落盘」，循环逻辑在 Agent 里。
     // 工具注册表是硬编码的：工具不是编译项，也不需要用户配置。
-    var scheduler = Scheduler.init(gpa_allocator, io, &storage, &model, tool.registry, cfg.max_iters);
+    var scheduler = Scheduler.init(gpa_allocator, io, &storage, &model, tool_registry, cfg.max_iters);
     defer scheduler.deinit();
     // 压缩阈值按窗口占比触发；窗口与五档比例都来自配置层。
     scheduler.context_options = .{
@@ -100,7 +101,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── 6. 选模式 ──────────────────────────────────────────────────
     // ACP 模式把 stdin/stdout 全让给协议帧，普通输出一律不能有。
-    if (hasFlag(init.args, Acp.flag)) return runAcp(gpa_allocator, io, &scheduler);
+    if (hasFlag(init.args, acp_flag)) return runAcp(gpa_allocator, io, &scheduler);
 
     const prompt = (try env.read(allocator, init.environ, env.prompt)) orelse default_prompt;
     return runOnce(&scheduler, prompt);
@@ -108,7 +109,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 /// ACP 模式：服务端循环读写 stdio，直到 stdin 关闭。
 fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler) !void {
-    var server = Acp.Server.init(allocator, io, scheduler);
+    var server = AcpServer.init(allocator, io, scheduler);
     defer server.deinit();
     try server.run();
 }
@@ -118,7 +119,7 @@ fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler) !void
 const CliSink = struct {
     state: enum { idle, in_reasoning, in_text } = .idle,
 
-    fn onDelta(context: *anyopaque, delta: Model.Model.Delta) void {
+    fn onDelta(context: *anyopaque, delta: Model.Delta) void {
         const self: *CliSink = @ptrCast(@alignCast(context));
         switch (delta) {
             .reasoning => |chunk| {
@@ -180,7 +181,7 @@ fn hasFlag(args: std.process.Args, flag: []const u8) bool {
     return false;
 }
 
-fn printReason(reason: Agent.StopReason) void {
+fn printReason(reason: StopReason) void {
     switch (reason) {
         .completed => std.debug.print("stop: completed\n", .{}),
         .cancelled => std.debug.print("stop: cancelled\n", .{}),

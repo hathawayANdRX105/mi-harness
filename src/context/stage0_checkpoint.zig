@@ -4,7 +4,8 @@
 //! 摘要取代，发给模型时跳过；records 本身永远保留（回放/审计用）。
 
 const std = @import("std");
-const Agent = @import("../agent.zig");
+const Record = @import("../runtime/agent.zig").Record;
+const Part = @import("../runtime/agent.zig").Part;
 
 /// 最后一条检查点的内容视图。
 pub const SummaryRef = struct {
@@ -23,7 +24,7 @@ pub const entry_max_chars: usize = 4_000;
 pub const text_max_chars: usize = 2_000;
 
 /// 最后一条检查点；没有返回 null。
-pub fn lastSummary(history: []const Agent.Record) ?SummaryRef {
+pub fn lastSummary(history: []const Record) ?SummaryRef {
     var i = history.len;
     while (i > 0) {
         i -= 1;
@@ -38,7 +39,7 @@ pub fn lastSummary(history: []const Agent.Record) ?SummaryRef {
 /// 可见记录的起始下标：第一条 `id > until` 的记录；没有检查点时是 0。
 /// 注意可见记录不一定从最后一条 summary 之后开始——检查点写入前保留的
 /// 最近 turn 记录 id 也大于 until，必须按 id 过滤而不是按位置过滤。
-pub fn visibleStart(history: []const Agent.Record) usize {
+pub fn visibleStart(history: []const Record) usize {
     const last = lastSummary(history) orelse return 0;
     for (history, 0..) |record, i| {
         if (record.id > last.until) return i;
@@ -48,7 +49,7 @@ pub fn visibleStart(history: []const Agent.Record) usize {
 
 /// 当前 turn 的起点：最后一条 `.input` 记录的下标；没有 input 时是 history.len。
 /// 「当前 turn 不截断」等规则都以它为界。
-pub fn currentTurnStart(history: []const Agent.Record) usize {
+pub fn currentTurnStart(history: []const Record) usize {
     var i = history.len;
     while (i > 0) {
         i -= 1;
@@ -63,7 +64,7 @@ pub fn currentTurnStart(history: []const Agent.Record) usize {
 /// 计算压缩切点：保留最近 `keep_turns` 个 turn，返回这些 turn 的第一条
 /// `.input` 下标；切点之前的可见记录都进摘要。返回值一定 > visibleStart，
 /// 否则（没有更旧的可压缩内容）返回 null。
-pub fn cutForTurns(history: []const Agent.Record, keep_turns: usize) ?usize {
+pub fn cutForTurns(history: []const Record, keep_turns: usize) ?usize {
     if (keep_turns == 0) return null;
     const from = visibleStart(history);
     const turn_start = currentTurnStart(history);
@@ -90,7 +91,7 @@ pub fn cutForTurns(history: []const Agent.Record, keep_turns: usize) ?usize {
 
 /// 把 [from, to) 的记录渲染成摘要提示词用的纯文本。
 /// reasoning/turn_end 不进提示词；单条超长时按上限截断并标记。
-pub fn renderForSummary(allocator: std.mem.Allocator, history: []const Agent.Record, from: usize, to: usize) std.mem.Allocator.Error![]u8 {
+pub fn renderForSummary(allocator: std.mem.Allocator, history: []const Record, from: usize, to: usize) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -118,7 +119,7 @@ pub fn renderForSummary(allocator: std.mem.Allocator, history: []const Agent.Rec
 
 /// 只渲染对话文本（input/assistant）：S4 折叠时保留用户指令与结论，
 /// 工具输出交给文件清单处理。
-pub fn renderDialogue(allocator: std.mem.Allocator, history: []const Agent.Record, from: usize, to: usize) std.mem.Allocator.Error![]u8 {
+pub fn renderDialogue(allocator: std.mem.Allocator, history: []const Record, from: usize, to: usize) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -155,12 +156,12 @@ fn appendCapped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []c
 
 // ---- 测试 ----
 
-fn testRecord(id: u64, part: Agent.Part) Agent.Record {
+fn testRecord(id: u64, part: Part) Record {
     return .{ .id = id, .parent_id = if (id == 0) null else id - 1, .turn_id = 1, .part = part };
 }
 
 test "lastSummary：返回最后一条检查点" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "a" }),
         testRecord(2, .{ .summary = .{ .until = 1, .text = "s1" } }),
         testRecord(3, .{ .input = "b" }),
@@ -173,7 +174,7 @@ test "lastSummary：返回最后一条检查点" {
 
 test "visibleStart：按 id 过滤，跳过检查点前的保留尾部" {
     // 记录顺序：1..2 被摘要；3/4 是保留尾部（id > until 但在 summary 之前）。
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "old" }),
         testRecord(2, .{ .assistant = "old reply" }),
         testRecord(3, .{ .input = "kept" }),
@@ -186,7 +187,7 @@ test "visibleStart：按 id 过滤，跳过检查点前的保留尾部" {
 }
 
 test "cutForTurns：保留最近两个 turn，切点在 turn 边界" {
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "t1" }),
         testRecord(2, .{ .assistant = "a1" }),
         testRecord(3, .{ .input = "t2" }),
@@ -199,7 +200,7 @@ test "cutForTurns：保留最近两个 turn，切点在 turn 边界" {
     try std.testing.expectEqual(@as(?usize, 4), cutForTurns(&history, 2));
 
     // 只有 1 个 turn 时没有可压缩内容。
-    const short = [_]Agent.Record{
+    const short = [_]Record{
         testRecord(1, .{ .input = "only" }),
         testRecord(2, .{ .assistant = "a" }),
     };
@@ -210,7 +211,7 @@ test "renderForSummary：跳过 reasoning/turn_end，超长条目截断" {
     var long_buffer: [5_000]u8 = undefined;
     @memset(long_buffer[0..], 'z');
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "ask" }),
         testRecord(2, .{ .reasoning = "hidden" }),
         testRecord(3, .{ .assistant = &long_buffer }),
@@ -225,10 +226,10 @@ test "renderForSummary：跳过 reasoning/turn_end，超长条目截断" {
 }
 
 test "cutForTurns：空历史与无 input 历史返回 null，不越界" {
-    const empty = [_]Agent.Record{};
+    const empty = [_]Record{};
     try std.testing.expectEqual(@as(?usize, null), cutForTurns(&empty, 2));
 
-    const no_input = [_]Agent.Record{
+    const no_input = [_]Record{
         testRecord(1, .{ .assistant = "a" }),
         testRecord(2, .{ .turn_end = .completed }),
     };
@@ -239,7 +240,7 @@ test "renderForSummary：中文截断保持合法 UTF-8" {
     var buffer: [3_000]u8 = undefined;
     for (0..1_000) |i| @memcpy(buffer[i * 3 ..][0..3], "汉");
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .assistant = &buffer }),
     };
     const text = try renderForSummary(std.testing.allocator, &history, 0, history.len);

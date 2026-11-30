@@ -5,35 +5,40 @@
 const std = @import("std");
 const Model = @import("../model.zig").Model;
 const Tool = @import("../tool/root.zig").Tool;
-const Agent = @import("../agent.zig");
-const Storage = @import("../storage/storage.zig");
+const Agent = @import("agent.zig").Agent;
+const Record = @import("agent.zig").Record;
+const Observer = @import("agent.zig").Observer;
+const Control = @import("agent.zig").Control;
+const StopReason = @import("agent.zig").StopReason;
+const Storage = @import("../storage/storage.zig").Storage;
+const SessionInfo = @import("../storage/storage.zig").SessionInfo;
 const Context = @import("../context/root.zig");
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    storage: *Storage.Storage,
+    storage: *Storage,
     model: *const Model,
     tools: []const Tool,
     max_iters: u32,
     /// 压缩策略（窗口/阈值），由 main 从 Config 注入；默认值供测试。
     context_options: Context.Options = .initial,
     /// 已注册的 Agent，key 是 agent id。ACP 的 sessionId 就映射到这里的 id。
-    agents: std.AutoHashMapUnmanaged(u64, *Agent.Agent) = .empty,
+    agents: std.AutoHashMapUnmanaged(u64, *Agent) = .empty,
     /// 下一个候选 id；新建 Agent 时从这里开始找空位。
     next_agent_id: u64 = 1,
     /// 每个会话的工作目录（工具的执行环境）。ACP 由 session/new、session/load
     /// 传入；CLI 用进程 cwd（默认 "."）。不落盘：ACP 的 load 请求本来就带 cwd。
     cwds: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
 
-    pub const Error = std.mem.Allocator.Error || Storage.Storage.Error || error{
+    pub const Error = std.mem.Allocator.Error || Storage.Error || error{
         AgentExists,
         AgentNotFound,
         SessionNotFound,
         IdSpaceExhausted,
     };
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage.Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
         return .{ .allocator = allocator, .io = io, .storage = storage, .model = model, .tools = tools, .max_iters = max_iters };
     }
 
@@ -67,14 +72,14 @@ pub const Scheduler = struct {
         return self.cwds.get(agent_id) orelse ".";
     }
 
-    pub fn register(self: *Scheduler, agent: Agent.Agent) Error!void {
+    pub fn register(self: *Scheduler, agent: Agent) Error!void {
         // 约定：无论成功失败，agent 的所有权都交给 Scheduler，调用方不要再 deinit。
         var pending = agent;
         errdefer pending.deinit();
 
         if (self.agents.contains(pending.id)) return error.AgentExists;
 
-        const owned = try self.allocator.create(Agent.Agent);
+        const owned = try self.allocator.create(Agent);
         errdefer self.allocator.destroy(owned);
 
         owned.* = pending;
@@ -86,7 +91,7 @@ pub const Scheduler = struct {
     }
 
     /// 只读访问已注册的 Agent，给上层（CLI 打印、ACP 通知）看记录用。
-    pub fn getAgent(self: *Scheduler, agent_id: u64) ?*const Agent.Agent {
+    pub fn getAgent(self: *Scheduler, agent_id: u64) ?*const Agent {
         return self.agents.get(agent_id);
     }
 
@@ -95,31 +100,40 @@ pub const Scheduler = struct {
     pub fn restore(self: *Scheduler, agent_id: u64) Error!void {
         if (self.agents.contains(agent_id)) return;
         const records = try self.storage.loadHistory(agent_id, self.allocator);
-        try self.register(Agent.Agent.restore(self.allocator, agent_id, records));
+        const ids = self.storage.nextIds(agent_id) catch |err| {
+            Storage.freeHistory(self.allocator, records);
+            return err;
+        };
+        var agent = Agent.restore(self.allocator, agent_id, records);
+        // seq 是 session 全局单调的：切回旧分支后，另一条分支可能用掉了更大的
+        // seq。只用路径 max+1 会撞主键，因此以 nextIds 为准。
+        agent.next_id = @max(agent.next_id, ids.seq);
+        agent.next_turn_id = @max(agent.next_turn_id, ids.turn);
+        try self.register(agent);
     }
 
     /// 只恢复「确实存在历史」的 Agent；没有历史返回 `SessionNotFound`。
     /// ACP 的 session/load 用这个：加载一个不存在的会话必须报错，
-    /// 不能静默变成新建，更不能为客户端指定的任意 id 创建历史文件。
+    /// 不能静默变成新建，更不能为客户端指定的任意 id 创建历史记录。
     pub fn restoreExisting(self: *Scheduler, agent_id: u64) Error!void {
         if (self.agents.contains(agent_id)) return;
         if (!try self.storage.hasHistory(agent_id)) return error.SessionNotFound;
         try self.restore(agent_id);
     }
 
-    /// 列出所有有落盘历史的会话（升序），附各自落盘的 cwd。给 UI 的会话列表用。
-    /// 只能在主线程调用（Dir.iterate 游标共享 + 要求 .iterate=true 的目录）。
-    pub fn listSessions(self: *Scheduler, allocator: std.mem.Allocator) Error![]Storage.SessionInfo {
+    /// 列出所有有 entries 且有 cwd 的会话（升序）。Storage 内部用互斥锁串行化，
+    /// 不再依赖目录游标，可从任意线程调用。
+    pub fn listSessions(self: *Scheduler, allocator: std.mem.Allocator) Error![]SessionInfo {
         return self.storage.listSessions(allocator);
     }
     /// 新建一个空 Agent 并注册，返回它的 id。
-    /// 跳过已注册或已有历史文件的 id，避免新会话与旧历史共用编号。
+    /// 跳过已注册或已有 entries 的 id，避免新会话与旧历史共用编号。
     pub fn create(self: *Scheduler) Error!u64 {
         var agent_id = self.next_agent_id;
         while (true) {
             const taken = self.agents.contains(agent_id) or try self.storage.hasHistory(agent_id);
             if (!taken) {
-                try self.register(Agent.Agent{ .id = agent_id, .allocator = self.allocator });
+                try self.register(Agent{ .id = agent_id, .allocator = self.allocator });
                 self.next_agent_id = if (agent_id == std.math.maxInt(u64)) agent_id else agent_id + 1;
                 return agent_id;
             }
@@ -130,22 +144,28 @@ pub const Scheduler = struct {
     }
 
     pub const Turn = struct {
-        reason: Agent.StopReason,
+        reason: StopReason,
         /// 本 turn 新追加的记录（`Agent.records` 的后缀），调用方只读。
-        added: []const Agent.Record,
+        added: []const Record,
     };
 
     /// 跑一个 turn：Agent 的循环往 records 里追加，然后把新增部分落盘。
     /// 返回新增的记录，避免调用方自己记 start 下标再去翻 Agent 内部。
-    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, observer: Agent.Observer, control: Agent.Control) Error!Turn {
+    pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, observer: Observer, control: Control) Error!Turn {
         const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
         // 压缩策略统一由调度层注入，Agent 不感知配置来源。
         agent.context_options = self.context_options;
         const history_start = agent.records.items.len;
+        const next_id_before = agent.next_id;
+        const next_turn_before = agent.next_turn_id;
         const reason = agent.run(self.model, self.tools, input, self.max_iters, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
 
         self.storage.appendTurn(agent_id, agent.records.items[history_start..]) catch |err| {
             agent.rollbackTo(history_start);
+            // rollbackTo 只能按内存路径重算；恢复前必须把 restore 对齐的
+            // session 全局 floor 放回去，否则 rewind 后一次失败会永久 HistoryConflict。
+            agent.next_id = next_id_before;
+            agent.next_turn_id = next_turn_before;
             return err;
         };
         return .{ .reason = reason, .added = agent.records.items[history_start..] };
@@ -161,13 +181,20 @@ fn unusedRequest(context: *anyopaque, allocator: std.mem.Allocator, request: Mod
     return error.Failed;
 }
 
+fn testStorage(tmp: *std.testing.TmpDir) !Storage {
+    const path = try std.fs.path.resolve(std.testing.allocator, &.{ std.testing.TmpDir.parent_dir_path, tmp.sub_path[0..], "sessions.db" });
+    defer std.testing.allocator.free(path);
+    return Storage.open(std.testing.allocator, std.testing.io, path);
+}
+
 test "create：跳过已注册和已有历史的 id" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var storage = Storage.Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+    var storage = try testStorage(&tmp);
+    defer storage.deinit();
 
-    // agent 1 已有历史文件，agent 2 已被注册，所以新会话从 3 开始。
-    const records = [_]Agent.Record{
+    // agent 1 已有 entries，agent 2 已被注册，所以新会话从 3 开始。
+    const records = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
     };
     try storage.appendTurn(1, &records);
@@ -175,7 +202,7 @@ test "create：跳过已注册和已有历史的 id" {
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
     var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
     defer scheduler.deinit();
-    try scheduler.register(Agent.Agent{ .id = 2, .allocator = std.testing.allocator });
+    try scheduler.register(Agent{ .id = 2, .allocator = std.testing.allocator });
 
     try std.testing.expectEqual(@as(u64, 3), try scheduler.create());
     try std.testing.expectEqual(@as(u64, 4), try scheduler.create());
@@ -184,7 +211,8 @@ test "create：跳过已注册和已有历史的 id" {
 test "runTurn：把调度层的压缩配置注入 Agent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var storage = Storage.Storage{ .io = std.testing.io, .allocator = std.testing.allocator, .dir = tmp.dir };
+    var storage = try testStorage(&tmp);
+    defer storage.deinit();
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
     var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
@@ -198,4 +226,93 @@ test "runTurn：把调度层的压缩配置注入 Agent" {
     const agent = scheduler.getAgent(agent_id).?;
     try std.testing.expectEqual(@as(usize, 4_096), agent.context_options.window_tokens);
     try std.testing.expectEqual(@as(f32, 0.65), agent.context_options.thresholds.budget_reduce);
+}
+
+test "restore：rewind 后从全局 next seq 继续，不撞旧分支" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = try testStorage(&tmp);
+    defer storage.deinit();
+
+    const first = [_]Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "a" } },
+        .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .assistant = "b" } },
+        .{ .id = 3, .parent_id = 2, .turn_id = 1, .part = .{ .turn_end = .completed } },
+    };
+    try storage.appendTurn(1, &first);
+
+    const old_branch = [_]Record{
+        .{ .id = 4, .parent_id = 3, .turn_id = 2, .part = .{ .input = "old" } },
+        .{ .id = 5, .parent_id = 4, .turn_id = 2, .part = .{ .turn_end = .completed } },
+    };
+    try storage.appendTurn(1, &old_branch);
+    _ = try storage.rewind(1, 3, "test");
+
+    const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    defer scheduler.deinit();
+    try scheduler.restore(1);
+
+    // 路径 max 是 3，但旧分支已经用掉 4/5；恢复必须从 6 开始。
+    const restored = scheduler.getAgent(1).?;
+    try std.testing.expectEqual(@as(u64, 6), restored.next_id);
+    try std.testing.expectEqual(@as(u64, 3), restored.next_turn_id);
+
+    const turn = try scheduler.runTurn(1, "after rewind", .{}, .{});
+    switch (turn.reason) {
+        .failed => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    const loaded = try storage.loadHistory(1, std.testing.allocator);
+    defer Storage.freeHistory(std.testing.allocator, loaded);
+    try std.testing.expectEqual(@as(usize, 5), loaded.len);
+    try std.testing.expectEqual(@as(u64, 3), loaded[2].id);
+    try std.testing.expectEqual(@as(u64, 6), loaded[3].id);
+    try std.testing.expectEqual(@as(?u64, 3), loaded[3].parent_id);
+    try std.testing.expectEqualStrings("after rewind", loaded[3].part.input);
+}
+
+test "runTurn：append 失败后保留 session 全局 next_id" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = try testStorage(&tmp);
+    defer storage.deinit();
+
+    const first = [_]Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "a" } },
+        .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .assistant = "b" } },
+        .{ .id = 3, .parent_id = 2, .turn_id = 1, .part = .{ .turn_end = .completed } },
+    };
+    try storage.appendTurn(1, &first);
+    const old_branch = [_]Record{
+        .{ .id = 4, .parent_id = 3, .turn_id = 2, .part = .{ .input = "old" } },
+        .{ .id = 5, .parent_id = 4, .turn_id = 2, .part = .{ .turn_end = .completed } },
+    };
+    try storage.appendTurn(1, &old_branch);
+    _ = try storage.rewind(1, 3, "test");
+
+    const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    defer scheduler.deinit();
+    try scheduler.restore(1);
+
+    // 让 turn_id=3 的第一次插入失败，模拟 DbBusy/磁盘错误。
+    try storage.conn.exec(
+        "CREATE TRIGGER fail_turn3 BEFORE INSERT ON entries WHEN NEW.turn_id = 3 " ++
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    );
+    try std.testing.expectError(error.DbExecFailed, scheduler.runTurn(1, "fail", .{}, .{}));
+    try storage.conn.exec("DROP TRIGGER fail_turn3");
+
+    const agent = scheduler.getAgent(1).?;
+    try std.testing.expectEqual(@as(u64, 6), agent.next_id);
+    try std.testing.expectEqual(@as(u64, 3), agent.next_turn_id);
+
+    _ = try scheduler.runTurn(1, "after failure", .{}, .{});
+    const loaded = try storage.loadHistory(1, std.testing.allocator);
+    defer Storage.freeHistory(std.testing.allocator, loaded);
+    try std.testing.expectEqual(@as(usize, 5), loaded.len);
+    try std.testing.expectEqual(@as(u64, 6), loaded[3].id);
+    try std.testing.expectEqualStrings("after failure", loaded[3].part.input);
 }

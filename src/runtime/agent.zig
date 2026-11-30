@@ -3,9 +3,9 @@
 //! Storage 与 Model 只读写这些类型。
 
 const std = @import("std");
-const Tool = @import("tool/root.zig").Tool;
-const Model = @import("model.zig").Model;
-const Context = @import("context/root.zig");
+const Tool = @import("../tool/root.zig").Tool;
+const Model = @import("../model.zig").Model;
+const Context = @import("../context/root.zig");
 
 const system_prompt = "You are a helpful coding agent.";
 

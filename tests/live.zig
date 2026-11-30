@@ -198,8 +198,8 @@ test "live：一个完整 turn，模型调用 read 读文件" {
     var live = try requireLive();
     defer live.deinit();
 
-    // 隔离的历史目录 + 一个现成文件，供 read 工具读。iterate：session/list 要扫目录。
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    // 隔离的历史目录 + 一个现成文件，供 read 工具读。
+    var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const process_cwd = try std.process.currentPathAlloc(io, std.testing.allocator);
     defer std.testing.allocator.free(process_cwd);
@@ -208,7 +208,10 @@ test "live：一个完整 turn，模型调用 read 读文件" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "the answer is 42\n" });
 
-    var storage = Storage{ .io = io, .allocator = std.testing.allocator, .dir = tmp.dir };
+    const db_path = try std.fs.path.join(std.testing.allocator, &.{ cwd, "sessions.db" });
+    defer std.testing.allocator.free(db_path);
+    var storage = try Storage.open(std.testing.allocator, io, db_path);
+    defer storage.deinit();
     const openai = try live.openAi();
     defer {
         openai.deinit();
@@ -252,6 +255,8 @@ test "live：一个完整 turn，模型调用 read 读文件" {
 
 const Context = kymido.context;
 const Agent = kymido.Agent;
+const Record = kymido.Record;
+const Part = kymido.Part;
 
 fn liveFill(allocator: std.mem.Allocator, n: usize, ch: u8) ![]u8 {
     const buffer = try allocator.alloc(u8, n);
@@ -259,7 +264,7 @@ fn liveFill(allocator: std.mem.Allocator, n: usize, ch: u8) ![]u8 {
     return buffer;
 }
 
-fn liveRecord(id: u64, part: Agent.Part) Agent.Record {
+fn liveRecord(id: u64, part: Part) Record {
     return .{ .id = id, .parent_id = if (id == 0) null else id - 1, .turn_id = 1, .part = part };
 }
 
@@ -280,7 +285,7 @@ test "live：S1/S2 发送视图对 100k 字符历史生效且请求成功" {
     const filler = try liveFill(a, 40_000, 'f');
     defer a.free(filler);
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         liveRecord(1, .{ .input = "read big.txt" }),
         liveRecord(2, .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"big.txt\"}" } }),
         liveRecord(3, .{ .tool_result = .{ .call_id = "c1", .output = big_output, .failed = false } }),
@@ -332,7 +337,7 @@ test "live：S3 摘要检查点写入后，真实 turn 继续可用" {
     const reply_text = try liveFill(a, 10_000, 'a');
     defer a.free(reply_text);
 
-    var agent = Agent.Agent{ .id = 1, .allocator = a };
+    var agent = Agent{ .id = 1, .allocator = a };
     defer agent.deinit();
     var turn: u64 = 1;
     while (turn <= 3) : (turn += 1) {
@@ -376,7 +381,7 @@ test "live：S4 文件清单折叠（零模型）" {
     const filler = try liveFill(a, 20_000, 'z');
     defer a.free(filler);
 
-    var agent = Agent.Agent{ .id = 1, .allocator = a };
+    var agent = Agent{ .id = 1, .allocator = a };
     defer agent.deinit();
     // 只有 2 个 turn：S3 的切点不存在；
     // 历史含 read 调用且窗口占比 > 0.9 → S4 折叠。
@@ -432,7 +437,7 @@ test "live：S5 整体重写（beam）" {
     const text = try liveFill(a, 50_000, 'q');
     defer a.free(text);
 
-    var agent = Agent.Agent{ .id = 1, .allocator = a };
+    var agent = Agent{ .id = 1, .allocator = a };
     defer agent.deinit();
     // 2 个 turn（S3 无切点）+ 无 read 记录（S4 无可折叠）→ 只剩 S5。
     try agent.append(1, .{ .input = text });
@@ -472,7 +477,7 @@ test "live：压缩后模型能从摘要里取回关键事实" {
     const filler_reply = try liveFill(a, 10_000, 'y');
     defer a.free(filler_reply);
 
-    var agent = Agent.Agent{ .id = 1, .allocator = a, .context_options = .{ .window_tokens = 26_000 } };
+    var agent = Agent{ .id = 1, .allocator = a, .context_options = .{ .window_tokens = 26_000 } };
     defer agent.deinit();
 
     // turn 1 放关键事实；后续 turn 全是填充，保证事实现落在「被摘要」的较早区间。

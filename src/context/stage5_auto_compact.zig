@@ -1,10 +1,13 @@
-//! Stage 5: AutoCompact（harness-rs >95%）——主模型整体重写对话。
+//! Stage 5: AutoCompact（>95%）——主模型整体重写对话。
 //!
 //! 最后一搏：把当前检查点之后的全部历史交给主模型改写成一份交接文档；
 //! 不留尾部原文（与 S3 的差别）。失败返回 null，由调用方决定是否接受失败。
 
 const std = @import("std");
-const Agent = @import("../agent.zig");
+const Record = @import("../runtime/agent.zig").Record;
+const Part = @import("../runtime/agent.zig").Part;
+const Control = @import("../runtime/agent.zig").Control;
+const Summary = @import("../runtime/agent.zig").Summary;
 const Model = @import("../model.zig").Model;
 const checkpoint = @import("stage0_checkpoint.zig");
 
@@ -24,9 +27,9 @@ const instruction =
 pub fn rewrite(
     allocator: std.mem.Allocator,
     model: *const Model,
-    history: []const Agent.Record,
-    control: Agent.Control,
-) (std.mem.Allocator.Error || Model.CallError)!?Agent.Summary {
+    history: []const Record,
+    control: Control,
+) (std.mem.Allocator.Error || Model.CallError)!?Summary {
     const from = checkpoint.visibleStart(history);
     const to = history.len;
     if (from >= to) return null;
@@ -36,7 +39,7 @@ pub fn rewrite(
     const prompt = try std.fmt.allocPrint(allocator, "{s}\n\nConversation:\n{s}", .{ instruction, rendered });
     defer allocator.free(prompt);
 
-    const single = [_]Agent.Record{
+    const single = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 0, .part = .{ .input = prompt } },
     };
     const response = model.request(allocator, .{
@@ -70,7 +73,7 @@ const StubModel = struct {
     }
 };
 
-fn testRecord(id: u64, part: Agent.Part) Agent.Record {
+fn testRecord(id: u64, part: Part) Record {
     return .{ .id = id, .parent_id = if (id == 0) null else id - 1, .turn_id = 1, .part = part };
 }
 
@@ -78,7 +81,7 @@ test "rewrite：整体替换为检查点，until 是最后一条 id" {
     var stub = StubModel{ .reply = "handoff summary" };
     const model = Model{ .context = &stub, .request_fn = StubModel.request };
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "任务" }),
         testRecord(2, .{ .assistant = "进展" }),
         testRecord(3, .{ .summary = .{ .until = 1, .text = "旧摘要" } }),
@@ -95,12 +98,12 @@ test "rewrite：模型失败返回 null；没有可见内容也返回 null" {
     var stub = StubModel{ .reply = "ignored", .fail = true };
     const model = Model{ .context = &stub, .request_fn = StubModel.request };
 
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "任务" }),
         testRecord(2, .{ .assistant = "进展" }),
     };
-    try std.testing.expectEqual(@as(?Agent.Summary, null), try rewrite(std.testing.allocator, &model, &history, .{}));
+    try std.testing.expectEqual(@as(?Summary, null), try rewrite(std.testing.allocator, &model, &history, .{}));
 
-    const empty = [_]Agent.Record{};
-    try std.testing.expectEqual(@as(?Agent.Summary, null), try rewrite(std.testing.allocator, &model, &empty, .{}));
+    const empty = [_]Record{};
+    try std.testing.expectEqual(@as(?Summary, null), try rewrite(std.testing.allocator, &model, &empty, .{}));
 }

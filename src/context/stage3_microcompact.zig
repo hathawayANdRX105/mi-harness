@@ -1,10 +1,13 @@
-//! Stage 3: Microcompact（harness-rs >80%）——较早片段摘要成检查点。
+//! Stage 3: Microcompact（>80%）——较早片段摘要成检查点。
 //!
 //! 保留最近 `keep_tail_turns` 个 turn 原文，之前的可见记录交给模型摘要，
 //! 产出 `Part.summary` 记录。失败时返回 null（保留原历史，不写半截检查点）。
 
 const std = @import("std");
-const Agent = @import("../agent.zig");
+const Record = @import("../runtime/agent.zig").Record;
+const Part = @import("../runtime/agent.zig").Part;
+const Control = @import("../runtime/agent.zig").Control;
+const Summary = @import("../runtime/agent.zig").Summary;
 const Model = @import("../model.zig").Model;
 const checkpoint = @import("stage0_checkpoint.zig");
 
@@ -30,10 +33,10 @@ const instruction =
 pub fn summarize(
     allocator: std.mem.Allocator,
     model: *const Model,
-    history: []const Agent.Record,
+    history: []const Record,
     keep_tail_turns: usize,
-    control: Agent.Control,
-) Error!?Agent.Summary {
+    control: Control,
+) Error!?Summary {
     const cut = checkpoint.cutForTurns(history, keep_tail_turns) orelse return null;
     const from = checkpoint.visibleStart(history);
     if (cut <= from) return null;
@@ -57,7 +60,7 @@ pub fn summarize(
         try std.fmt.allocPrint(allocator, "{s}\n\nConversation segment:\n{s}", .{ instruction, rendered });
     defer allocator.free(prompt);
 
-    const single = [_]Agent.Record{
+    const single = [_]Record{
         .{ .id = 1, .parent_id = null, .turn_id = 0, .part = .{ .input = prompt } },
     };
     const response = model.request(allocator, .{
@@ -101,11 +104,11 @@ const StubModel = struct {
     }
 };
 
-fn testRecord(id: u64, part: Agent.Part) Agent.Record {
+fn testRecord(id: u64, part: Part) Record {
     return .{ .id = id, .parent_id = if (id == 0) null else id - 1, .turn_id = 1, .part = part };
 }
 
-fn testHistory() [7]Agent.Record {
+fn testHistory() [7]Record {
     return .{
         testRecord(1, .{ .input = "把 bug 修掉" }),
         testRecord(2, .{ .assistant = "先读文件" }),
@@ -138,18 +141,18 @@ test "summarize：模型失败返回 null，不写检查点" {
     const model = Model{ .context = &stub, .request_fn = StubModel.request };
 
     const h = testHistory();
-    try std.testing.expectEqual(@as(?Agent.Summary, null), try summarize(std.testing.allocator, &model, &h, 2, .{}));
+    try std.testing.expectEqual(@as(?Summary, null), try summarize(std.testing.allocator, &model, &h, 2, .{}));
 }
 
 test "summarize：turn 太少没有可压缩内容" {
     var stub = StubModel{ .reply = "ignored" };
     const model = Model{ .context = &stub, .request_fn = StubModel.request };
 
-    const h = [_]Agent.Record{
+    const h = [_]Record{
         testRecord(1, .{ .input = "只有一轮" }),
         testRecord(2, .{ .assistant = "好" }),
     };
-    try std.testing.expectEqual(@as(?Agent.Summary, null), try summarize(std.testing.allocator, &model, &h, 2, .{}));
+    try std.testing.expectEqual(@as(?Summary, null), try summarize(std.testing.allocator, &model, &h, 2, .{}));
 }
 
 test "summarize：第二次摘要把上一检查点文本带进提示词" {
@@ -159,7 +162,7 @@ test "summarize：第二次摘要把上一检查点文本带进提示词" {
 
     // 3 个旧 turn → 检查点 → 又 2 个 turn：切点落在检查点之后的 turn 上，
     // 上一摘要不在 [from, cut) 内，必须显式并入。
-    const history = [_]Agent.Record{
+    const history = [_]Record{
         testRecord(1, .{ .input = "t1" }),
         testRecord(2, .{ .assistant = "a1" }),
         testRecord(3, .{ .turn_end = .completed }),
