@@ -93,6 +93,13 @@ pub const Conn = struct {
         return stmt.columnInt(0);
     }
 
+    /// 上一条 INSERT/UPDATE/DELETE 实际影响的行数。
+    /// 用来区分“没有这一行”和“写成功但值相同”的场景。
+    pub fn changes(self: *Conn) usize {
+        const count = c.sqlite3_changes(self.handle);
+        return if (count <= 0) 0 else @intCast(count);
+    }
+
     pub fn setUserVersion(self: *Conn, version: i64) Error!void {
         var buffer: [64]u8 = undefined;
         const sql = std.fmt.bufPrint(&buffer, "PRAGMA user_version = {d}", .{version}) catch return error.DbExecFailed;
@@ -132,6 +139,12 @@ pub const Stmt = struct {
         return self.bindNull(index);
     }
 
+    /// 绑定 BLOB 参数；SQLite 会复制（SQLITE_TRANSIENT），调用方可以释放原切片。
+    pub fn bindBlob(self: *Stmt, index: c_int, value: []const u8) Error!void {
+        if (c.sqlite3_bind_blob(self.handle, index, value.ptr, @intCast(value.len), c.SQLITE_TRANSIENT) != c.SQLITE_OK)
+            return error.DbExecFailed;
+    }
+
     /// 复用同一条 INSERT：清掉上一轮的执行状态；绑定参数会全部重设。
     pub fn reset(self: *Stmt) Error!void {
         if (c.sqlite3_reset(self.handle) != c.SQLITE_OK) return error.DbExecFailed;
@@ -165,6 +178,14 @@ pub const Stmt = struct {
     pub fn columnOptionalText(self: *Stmt, allocator: std.mem.Allocator, index: c_int) (Error || std.mem.Allocator.Error)!?[]u8 {
         if (self.columnIsNull(index)) return null;
         return try self.columnText(allocator, index);
+    }
+
+    /// 读取 BLOB 列；调用方负责释放。
+    pub fn columnBlob(self: *Stmt, allocator: std.mem.Allocator, index: c_int) (Error || std.mem.Allocator.Error)![]u8 {
+        if (self.columnIsNull(index)) return error.DbExecFailed;
+        const ptr = c.sqlite3_column_blob(self.handle, index);
+        const len: usize = @intCast(c.sqlite3_column_bytes(self.handle, index));
+        return allocator.dupe(u8, @as([*]const u8, @ptrCast(ptr))[0..len]);
     }
 };
 

@@ -101,15 +101,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── 6. 选模式 ──────────────────────────────────────────────────
     // ACP 模式把 stdin/stdout 全让给协议帧，普通输出一律不能有。
-    if (hasFlag(init.args, acp_flag)) return runAcp(gpa_allocator, io, &scheduler);
+    const user_home = try env.read(allocator, init.environ, env.user_home);
+    if (hasFlag(init.args, acp_flag)) return runAcp(gpa_allocator, io, &scheduler, user_home);
 
     const prompt = (try env.read(allocator, init.environ, env.prompt)) orelse default_prompt;
     return runOnce(&scheduler, prompt);
 }
 
 /// ACP 模式：服务端循环读写 stdio，直到 stdin 关闭。
-fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler) !void {
+fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler, home_dir: ?[]const u8) !void {
     var server = AcpServer.init(allocator, io, scheduler);
+    server.home_dir = home_dir;
     defer server.deinit();
     try server.run();
 }

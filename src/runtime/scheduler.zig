@@ -11,7 +11,9 @@ const Observer = @import("agent.zig").Observer;
 const Control = @import("agent.zig").Control;
 const StopReason = @import("agent.zig").StopReason;
 const Storage = @import("../storage/storage.zig").Storage;
-const SessionInfo = @import("../storage/storage.zig").SessionInfo;
+const SessionFilter = @import("../storage/storage.zig").SessionFilter;
+const SessionSummary = @import("../storage/storage.zig").SessionSummary;
+const WorkspaceInfo = @import("../storage/storage.zig").WorkspaceInfo;
 const Context = @import("../context/root.zig");
 
 pub const Scheduler = struct {
@@ -121,10 +123,52 @@ pub const Scheduler = struct {
         try self.restore(agent_id);
     }
 
-    /// 列出所有有 entries 且有 cwd 的会话（升序）。Storage 内部用互斥锁串行化，
-    /// 不再依赖目录游标，可从任意线程调用。
-    pub fn listSessions(self: *Scheduler, allocator: std.mem.Allocator) Error![]SessionInfo {
-        return self.storage.listSessions(allocator);
+    /// 列出会话（默认按最近活动倒序），过滤条件透传给存储层。
+    pub fn listSessions(self: *Scheduler, allocator: std.mem.Allocator, filter: SessionFilter) Error![]SessionSummary {
+        return self.storage.listSessions(allocator, filter);
+    }
+
+    /// 加载任意会话的历史（不注册 Agent）。UI 只读历史时用，不产生内存态。
+    pub fn loadHistory(self: *Scheduler, agent_id: u64, allocator: std.mem.Allocator) Error![]Record {
+        return self.storage.loadHistory(agent_id, allocator);
+    }
+
+    pub fn renameSession(self: *Scheduler, agent_id: u64, title: []const u8) Error!void {
+        return self.storage.renameSession(agent_id, title);
+    }
+
+    pub fn acknowledgeSession(self: *Scheduler, agent_id: u64) Error!void {
+        return self.storage.acknowledgeSession(agent_id);
+    }
+
+    /// 归档/恢复只影响持久化标记；调用方（ACP）负责在归档已加载会话时
+    /// 拒绝正在运行的 turn。
+    pub fn setArchived(self: *Scheduler, agent_id: u64, archived: bool) Error!void {
+        return self.storage.setArchived(agent_id, archived);
+    }
+
+    pub fn isArchived(self: *Scheduler, agent_id: u64) Error!bool {
+        return self.storage.sessionArchived(agent_id);
+    }
+
+    /// 删除已归档会话：先删存储，再清掉可能残留的内存 Agent 与 cwd。
+    /// 顺序反过来会在存储失败时丢失内存态，导致会话仍可 prompt 但历史没了。
+    pub fn deleteSession(self: *Scheduler, agent_id: u64) Error!void {
+        try self.storage.deleteSession(agent_id);
+
+        if (self.agents.fetchRemove(agent_id)) |entry| {
+            entry.value.deinit();
+            self.allocator.destroy(entry.value);
+        }
+        if (self.cwds.fetchRemove(agent_id)) |entry| self.allocator.free(entry.value);
+    }
+
+    pub fn listWorkspaces(self: *Scheduler, allocator: std.mem.Allocator) Error![]WorkspaceInfo {
+        return self.storage.listWorkspaces(allocator);
+    }
+
+    pub fn ensureWorkspace(self: *Scheduler, path: []const u8, title: ?[]const u8) Error!WorkspaceInfo {
+        return self.storage.ensureWorkspace(path, title);
     }
     /// 新建一个空 Agent 并注册，返回它的 id。
     /// 跳过已注册或已有 entries 的 id，避免新会话与旧历史共用编号。

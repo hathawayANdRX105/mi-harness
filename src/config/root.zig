@@ -127,7 +127,7 @@ pub const FieldBinding = struct {
 };
 
 /// 单一注册表。新增配置项 = 在此加一条 + 在 Config/Partial 加字段。
-/// models 是列表，只从 ZON 配，故 env_var/cli_flag 留空。
+/// models 可通过 ZON 配列表，也可通过 KYMIDO_MODELS（逗号分隔）覆盖。
 pub const registry = [_]FieldBinding{
     .{ .field = .base_url, .env_var = env.base_url, .cli_flag = arg.base_url },
     .{ .field = .api_key_env, .env_var = env.api_key_env, .cli_flag = arg.api_key_env },
@@ -138,7 +138,7 @@ pub const registry = [_]FieldBinding{
     .{ .field = .context_ratio_microcompact, .env_var = env.context_ratio_microcompact, .cli_flag = arg.context_ratio_microcompact },
     .{ .field = .context_ratio_collapse, .env_var = env.context_ratio_collapse, .cli_flag = arg.context_ratio_collapse },
     .{ .field = .context_ratio_auto_compact, .env_var = env.context_ratio_auto_compact, .cli_flag = arg.context_ratio_auto_compact },
-    .{ .field = .models },
+    .{ .field = .models, .env_var = env.models },
 };
 
 /// 加载并合并所有层。所有内存从 `allocator` 分配（传 arena，
@@ -446,4 +446,15 @@ test "压缩配置：命令行层覆盖窗口与阈值" {
 
     try std.testing.expectEqual(@as(usize, 32_000), cfg.context_window_tokens);
     try std.testing.expectEqual(@as(f32, 0.97), cfg.context_ratio_auto_compact);
+}
+
+test "KYMIDO_MODELS 环境变量覆盖模型列表" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_MODELS=fast-l, gemini-4-carbon"}), try makeArgs(a, &.{}));
+    try std.testing.expectEqual(@as(usize, 2), cfg.models.len);
+    try std.testing.expectEqualStrings("fast-l", cfg.models[0]);
+    try std.testing.expectEqualStrings("gemini-4-carbon", cfg.models[1]);
 }

@@ -25,6 +25,9 @@ const Model = @import("model.zig").Model;
 const Tool = @import("tool/root.zig").Tool;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 const Storage = @import("storage/storage.zig").Storage;
+const SessionFilter = @import("storage/storage.zig").SessionFilter;
+const SessionSummary = @import("storage/storage.zig").SessionSummary;
+const WorkspaceInfo = @import("storage/storage.zig").WorkspaceInfo;
 
 const Json = std.json;
 const Value = Json.Value;
@@ -41,6 +44,15 @@ const Method = enum {
     @"session/load",
     @"session/prompt",
     @"session/cancel",
+    @"session/rename",
+    @"session/archive",
+    @"session/unarchive",
+    @"session/delete",
+    @"session/history",
+    @"session/read",
+    @"workspace/list",
+    @"workspace/create",
+    @"workspace/dirs",
 };
 
 /// stdout 的帧输出句柄：主线程和 worker 线程共用一个 writer，所有写都串行化。
@@ -190,6 +202,8 @@ pub const Server = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     scheduler: ?*Scheduler = null,
+    /// `workspace/dirs` 默认根路径（由 `main` 传入 `$HOME`；未配置时回落到 `/home` 或 `/`）。
+    home_dir: ?[]const u8 = null,
     /// ACP 的 sessionId → Scheduler 的 agent id。key 由本结构持有。
     sessions: std.StringHashMapUnmanaged(u64) = .empty,
     /// 正在运行的 turn：agent_id -> 运行态。
@@ -351,6 +365,15 @@ pub const Server = struct {
             .@"session/load" => try self.handleSessionLoad(out, a, id.?, params),
             .@"session/prompt" => try self.handleSessionPrompt(out, a, id.?, params),
             .@"session/cancel" => try self.handleSessionCancel(out, a, id, params),
+            .@"session/rename" => try self.handleSessionRename(out, a, id.?, params),
+            .@"session/archive" => try self.handleSessionArchive(out, a, id.?, params, true),
+            .@"session/unarchive" => try self.handleSessionArchive(out, a, id.?, params, false),
+            .@"session/delete" => try self.handleSessionDelete(out, a, id.?, params),
+            .@"session/history" => try self.handleSessionHistory(out, a, id.?, params),
+            .@"session/read" => try self.handleSessionRead(out, a, id.?, params),
+            .@"workspace/list" => try self.handleWorkspaceList(out, a, id.?),
+            .@"workspace/create" => try self.handleWorkspaceCreate(out, a, id.?, params),
+            .@"workspace/dirs" => try self.handleWorkspaceDirs(out, a, id.?, params),
         }
     }
 
@@ -362,10 +385,20 @@ pub const Server = struct {
 
         var caps: Json.ObjectMap = .{};
         try caps.put(a, "loadSession", .{ .bool = true });
-        // session/list：SessionInfo 的 cwd 由 setCwd 随 session/new、session/load 落盘。
+        // 会话列表与生命周期：list 是 ACP 标准能力，其余是本实现扩展。
         var session_caps: Json.ObjectMap = .{};
         try session_caps.put(a, "list", .{ .object = .{} });
+        try session_caps.put(a, "rename", .{ .object = .{} });
+        try session_caps.put(a, "archive", .{ .object = .{} });
+        try session_caps.put(a, "unarchive", .{ .object = .{} });
+        try session_caps.put(a, "delete", .{ .object = .{} });
+        try session_caps.put(a, "history", .{ .object = .{} });
         try caps.put(a, "sessionCapabilities", .{ .object = session_caps });
+
+        var workspace_caps: Json.ObjectMap = .{};
+        try workspace_caps.put(a, "list", .{ .object = .{} });
+        try workspace_caps.put(a, "create", .{ .object = .{} });
+        try caps.put(a, "workspaceCapabilities", .{ .object = workspace_caps });
         try caps.put(a, "promptCapabilities", .{ .object = prompt_caps });
 
         var info: Json.ObjectMap = .{};
@@ -398,6 +431,9 @@ pub const Server = struct {
         const agent_id = scheduler.create() catch |err| return fail(out, a, id, err);
         // cwd 是工具的执行环境，并由 setCwd 持久化给 session/list。
         scheduler.setCwd(agent_id, cwd) catch |err| return fail(out, a, id, err);
+        if (stringParam(params, "title")) |title| {
+            scheduler.renameSession(agent_id, title) catch |err| return fail(out, a, id, err);
+        }
         const session_id = std.fmt.allocPrint(self.allocator, "{d}", .{agent_id}) catch {
             try sendError(out, a, id, -32603, "out of memory");
             return;
@@ -415,31 +451,358 @@ pub const Server = struct {
         try sendResult(out, a, id, .{ .object = result });
     }
 
-    /// 列出所有有落盘历史且有 cwd 的会话。可选 `cwd` 参数按工作目录过滤。
-    /// Storage 已过滤空 cwd；ACP SessionInfo 必填 sessionId + cwd。
+    /// 列出所有有落盘历史且有 cwd 的会话。可选过滤：cwd / archived / workspaceId。
+    /// 状态是请求时快照：archived > running > last_stop > idle。
     fn handleSessionList(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        // 投影状态前先回收已结束的 turn，否则已完成的 turn 会一直显示 running，
+        // 直到下一次 prompt 才恢复。
+        self.reap();
         const scheduler = self.scheduler orelse {
             try sendError(out, a, id, -32603, "scheduler not configured");
             return;
         };
-        const filter = stringParam(params, "cwd");
-        const sessions = scheduler.listSessions(a) catch |err| return fail(out, a, id, err);
+
+        const workspace_id: ?u64 = blk: {
+            if (intParam(params, "workspaceId")) |value| {
+                if (value < 0) {
+                    try sendError(out, a, id, -32602, "session/list: workspaceId must be positive");
+                    return;
+                }
+                break :blk @intCast(value);
+            }
+            if (stringParam(params, "workspaceId")) |text| {
+                break :blk std.fmt.parseInt(u64, text, 10) catch {
+                    try sendError(out, a, id, -32602, "session/list: workspaceId must be a number");
+                    return;
+                };
+            }
+            break :blk null;
+        };
+
+        const sessions = scheduler.listSessions(a, .{
+            .archived = boolParam(params, "archived"),
+            .workspace_id = workspace_id,
+            .cwd = stringParam(params, "cwd"),
+        }) catch |err| return fail(out, a, id, err);
 
         var listed: Json.Array = .init(a);
         for (sessions) |session| {
-            const cwd = session.cwd;
-            if (filter) |f| {
-                if (!std.mem.eql(u8, f, cwd)) continue;
-            }
             var entry: Json.ObjectMap = .{};
             const session_id = std.fmt.allocPrint(a, "{d}", .{session.id}) catch return oomError(out, a, id);
             entry.put(a, "sessionId", .{ .string = session_id }) catch return oomError(out, a, id);
-            entry.put(a, "cwd", .{ .string = cwd }) catch return oomError(out, a, id);
+            entry.put(a, "cwd", .{ .string = session.cwd }) catch return oomError(out, a, id);
+            entry.put(a, "archived", .{ .bool = session.archived }) catch return oomError(out, a, id);
+            entry.put(a, "status", .{ .string = sessionStatus(self, session) }) catch return oomError(out, a, id);
+            entry.put(a, "title", if (session.title) |title| .{ .string = title } else .null) catch return oomError(out, a, id);
+            entry.put(a, "lastStop", if (session.last_stop) |stop| .{ .string = stop } else .null) catch return oomError(out, a, id);
+            entry.put(a, "lastActiveAt", if (session.last_active_at) |ts| .{ .integer = ts } else .null) catch return oomError(out, a, id);
+            if (session.workspace_id) |workspace_id_value| {
+                const text = std.fmt.allocPrint(a, "{d}", .{workspace_id_value}) catch return oomError(out, a, id);
+                entry.put(a, "workspaceId", .{ .string = text }) catch return oomError(out, a, id);
+            } else {
+                entry.put(a, "workspaceId", .null) catch return oomError(out, a, id);
+            }
             listed.append(.{ .object = entry }) catch return oomError(out, a, id);
         }
 
         var result: Json.ObjectMap = .{};
         result.put(a, "sessions", .{ .array = listed }) catch return oomError(out, a, id);
+        try sendResult(out, a, id, .{ .object = result });
+    }
+
+    fn handleSessionRename(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        const session_id = stringParam(params, "sessionId") orelse {
+            try sendError(out, a, id, -32602, "session/rename: sessionId is required");
+            return;
+        };
+        const title = stringParam(params, "title") orelse {
+            try sendError(out, a, id, -32602, "session/rename: title is required");
+            return;
+        };
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const agent_id = parseSessionId(session_id) orelse {
+            try sendError(out, a, id, -32602, "session/rename: unknown sessionId");
+            return;
+        };
+        scheduler.renameSession(agent_id, title) catch |err| switch (err) {
+            error.SessionNotFound => return sendError(out, a, id, -32602, "session/rename: unknown sessionId"),
+            else => return fail(out, a, id, err),
+        };
+        try sendResult(out, a, id, .{ .object = .{} });
+    }
+
+    fn handleSessionArchive(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value, archived: bool) !void {
+        const session_id = stringParam(params, "sessionId") orelse {
+            try sendError(out, a, id, -32602, "session/archive: sessionId is required");
+            return;
+        };
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const agent_id = parseSessionId(session_id) orelse {
+            try sendError(out, a, id, -32602, "session/archive: unknown sessionId");
+            return;
+        };
+        self.reap();
+        if (archived and self.running.contains(agent_id)) {
+            try sendError(out, a, id, -32603, "session/archive: a turn is running");
+            return;
+        }
+        scheduler.setArchived(agent_id, archived) catch |err| switch (err) {
+            error.SessionNotFound => return sendError(out, a, id, -32602, "session/archive: unknown sessionId"),
+            else => return fail(out, a, id, err),
+        };
+        try sendResult(out, a, id, .{ .object = .{} });
+    }
+
+    fn handleSessionDelete(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        const session_id = stringParam(params, "sessionId") orelse {
+            try sendError(out, a, id, -32602, "session/delete: sessionId is required");
+            return;
+        };
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const agent_id = parseSessionId(session_id) orelse {
+            try sendError(out, a, id, -32602, "session/delete: unknown sessionId");
+            return;
+        };
+        self.reap();
+        if (self.running.contains(agent_id)) {
+            try sendError(out, a, id, -32603, "session/delete: a turn is running");
+            return;
+        }
+        scheduler.deleteSession(agent_id) catch |err| switch (err) {
+            error.SessionNotFound => return sendError(out, a, id, -32602, "session/delete: unknown sessionId"),
+            error.SessionNotArchived => return sendError(out, a, id, -32602, "session/delete: session is not archived"),
+            else => return fail(out, a, id, err),
+        };
+
+        // 删除后把本进程的 sessionId -> agentId 映射也清掉；key 归 map 所有。
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(a);
+        var it = self.sessions.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* == agent_id) stale.append(a, entry.key_ptr.*) catch return oomError(out, a, id);
+        }
+        for (stale.items) |key| {
+            _ = self.sessions.remove(key);
+            self.allocator.free(key);
+        }
+
+        try sendResult(out, a, id, .{ .object = .{} });
+    }
+
+    /// 历史记录：给 UI 重建完整对话（含文本、思考与工具调用/结果）。
+    fn handleSessionHistory(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        const session_id = stringParam(params, "sessionId") orelse {
+            try sendError(out, a, id, -32602, "session/history: sessionId is required");
+            return;
+        };
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const agent_id = parseSessionId(session_id) orelse {
+            try sendError(out, a, id, -32602, "session/history: unknown sessionId");
+            return;
+        };
+        const records = scheduler.loadHistory(agent_id, a) catch |err| switch (err) {
+            error.InvalidHistory => return sendError(out, a, id, -32602, "session/history: session history is corrupted"),
+            else => return fail(out, a, id, err),
+        };
+        defer Storage.freeHistory(a, records);
+
+        var messages: Json.Array = .init(a);
+        for (records) |record| {
+            var message: Json.ObjectMap = .{};
+            message.put(a, "seq", .{ .integer = @intCast(record.id) }) catch return oomError(out, a, id);
+            switch (record.part) {
+                .input => |value| {
+                    message.put(a, "kind", .{ .string = "input" }) catch return oomError(out, a, id);
+                    message.put(a, "text", .{ .string = value }) catch return oomError(out, a, id);
+                },
+                .assistant => |value| {
+                    message.put(a, "kind", .{ .string = "assistant" }) catch return oomError(out, a, id);
+                    message.put(a, "text", .{ .string = value }) catch return oomError(out, a, id);
+                },
+                .reasoning => |value| {
+                    message.put(a, "kind", .{ .string = "reasoning" }) catch return oomError(out, a, id);
+                    message.put(a, "text", .{ .string = value }) catch return oomError(out, a, id);
+                },
+                .tool_call => |call| {
+                    const title = std.fmt.allocPrint(a, "{s} {s}", .{ call.name, previewArg(call.arguments) }) catch return oomError(out, a, id);
+                    message.put(a, "kind", .{ .string = "tool_call" }) catch return oomError(out, a, id);
+                    message.put(a, "text", .{ .string = "" }) catch return oomError(out, a, id);
+                    message.put(a, "toolCallId", .{ .string = call.id }) catch return oomError(out, a, id);
+                    message.put(a, "toolName", .{ .string = call.name }) catch return oomError(out, a, id);
+                    message.put(a, "toolKind", .{ .string = toolKind(call.name) }) catch return oomError(out, a, id);
+                    message.put(a, "toolTitle", .{ .string = title }) catch return oomError(out, a, id);
+                    message.put(a, "toolInput", .{ .string = call.arguments }) catch return oomError(out, a, id);
+                },
+                .tool_result => |result| {
+                    message.put(a, "kind", .{ .string = "tool_result" }) catch return oomError(out, a, id);
+                    message.put(a, "text", .{ .string = "" }) catch return oomError(out, a, id);
+                    message.put(a, "toolCallId", .{ .string = result.call_id }) catch return oomError(out, a, id);
+                    message.put(a, "toolOutput", .{ .string = result.output }) catch return oomError(out, a, id);
+                    message.put(a, "toolFailed", .{ .bool = result.failed }) catch return oomError(out, a, id);
+                },
+                else => continue,
+            }
+            messages.append(.{ .object = message }) catch return oomError(out, a, id);
+        }
+
+        var result: Json.ObjectMap = .{};
+        result.put(a, "messages", .{ .array = messages }) catch return oomError(out, a, id);
+        try sendResult(out, a, id, .{ .object = result });
+    }
+
+    /// 用户切换查看会话后确认已读：在非运行状态下将终态清回 idle。
+    fn handleSessionRead(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        // 终态响应可能先于 worker 的完成标记到达客户端；先 join 已完成的 worker，
+        // 再判断会话是否仍在运行。
+        self.reap();
+        const session_id = stringParam(params, "sessionId") orelse {
+            try sendError(out, a, id, -32602, "session/read: sessionId is required");
+            return;
+        };
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const agent_id = parseSessionId(session_id) orelse {
+            try sendError(out, a, id, -32602, "session/read: unknown sessionId");
+            return;
+        };
+        if (!self.running.contains(agent_id)) {
+            scheduler.acknowledgeSession(agent_id) catch |err| return fail(out, a, id, err);
+        }
+        try sendResult(out, a, id, .{ .object = .{} });
+    }
+
+    fn handleWorkspaceList(self: *Server, out: Out, a: std.mem.Allocator, id: Value) !void {
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const workspaces = scheduler.listWorkspaces(a) catch |err| return fail(out, a, id, err);
+        defer Storage.freeWorkspaces(a, workspaces);
+
+        var listed: Json.Array = .init(a);
+        for (workspaces) |workspace| {
+            var entry: Json.ObjectMap = .{};
+            const workspace_id = std.fmt.allocPrint(a, "{d}", .{workspace.id}) catch return oomError(out, a, id);
+            entry.put(a, "workspaceId", .{ .string = workspace_id }) catch return oomError(out, a, id);
+            entry.put(a, "path", .{ .string = workspace.path }) catch return oomError(out, a, id);
+            entry.put(a, "title", .{ .string = workspace.title }) catch return oomError(out, a, id);
+            listed.append(.{ .object = entry }) catch return oomError(out, a, id);
+        }
+
+        var result: Json.ObjectMap = .{};
+        result.put(a, "workspaces", .{ .array = listed }) catch return oomError(out, a, id);
+        try sendResult(out, a, id, .{ .object = result });
+    }
+
+    fn handleWorkspaceCreate(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        const path = stringParam(params, "path") orelse {
+            try sendError(out, a, id, -32602, "workspace/create: path is required");
+            return;
+        };
+        if (!std.fs.path.isAbsolute(path)) {
+            try sendError(out, a, id, -32602, "workspace/create: path must be absolute");
+            return;
+        }
+        const scheduler = self.scheduler orelse {
+            try sendError(out, a, id, -32603, "scheduler not configured");
+            return;
+        };
+        const title = stringParam(params, "title");
+        const workspace = scheduler.ensureWorkspace(path, title) catch |err| return fail(out, a, id, err);
+        defer {
+            self.allocator.free(workspace.path);
+            self.allocator.free(workspace.title);
+        }
+
+        var result: Json.ObjectMap = .{};
+        const workspace_id = std.fmt.allocPrint(a, "{d}", .{workspace.id}) catch return oomError(out, a, id);
+        result.put(a, "workspaceId", .{ .string = workspace_id }) catch return oomError(out, a, id);
+        result.put(a, "path", .{ .string = workspace.path }) catch return oomError(out, a, id);
+        result.put(a, "title", .{ .string = workspace.title }) catch return oomError(out, a, id);
+        try sendResult(out, a, id, .{ .object = result });
+    }
+
+    /// 仅列出指定目录下的直接子目录（不返回文件，减少体积和性能开销）。
+    /// 缺省 `path` 时从 `home_dir` 起步，并校验 `path` 落在 `home_dir` 之下。
+    fn handleWorkspaceDirs(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
+        const home = self.home_dir orelse "/";
+        const requested = stringParam(params, "path");
+        const target = if (requested) |p| blk: {
+            if (p.len == 0) break :blk home;
+            if (!std.fs.path.isAbsolute(p)) {
+                try sendError(out, a, id, -32602, "workspace/dirs: path must be absolute");
+                return;
+            }
+            break :blk p;
+        } else home;
+
+        const normalized_home = std.fs.path.resolve(a, &.{home}) catch return fail(out, a, id, error.OutOfMemory);
+        const normalized_target = std.fs.path.resolve(a, &.{target}) catch {
+            try sendError(out, a, id, -32602, "workspace/dirs: invalid path");
+            return;
+        };
+
+        if (!isPathWithin(normalized_target, normalized_home)) {
+            try sendError(out, a, id, -32602, "workspace/dirs: path must be inside home directory");
+            return;
+        }
+
+        var dir = std.Io.Dir.openDirAbsolute(self.io, normalized_target, .{ .iterate = true }) catch |err| {
+            std.debug.print("acp: workspace/dirs open {s}: {s}\n", .{ normalized_target, @errorName(err) });
+            try sendError(out, a, id, -32602, "workspace/dirs: directory unavailable");
+            return;
+        };
+        defer dir.close(self.io);
+
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(self.io) catch |err| {
+            std.debug.print("acp: workspace/dirs iterate {s}: {s}\n", .{ normalized_target, @errorName(err) });
+            try sendError(out, a, id, -32602, "workspace/dirs: failed to read directory");
+            return;
+        }) |entry| {
+            if (entry.kind != .directory) continue;
+            // 默认跳过隐藏目录（如 .git/.cache），避免噪音；若需要可后续加参数开关。
+            if (entry.name.len > 0 and entry.name[0] == '.') continue;
+            const duped = a.dupe(u8, entry.name) catch return oomError(out, a, id);
+            names.append(a, duped) catch return oomError(out, a, id);
+        }
+
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.ascii.lessThanIgnoreCase(lhs, rhs);
+            }
+        }.lessThan);
+
+        var dirs: Json.Array = .init(a);
+        for (names.items) |name| {
+            const full_path = std.fs.path.join(a, &.{ normalized_target, name }) catch return oomError(out, a, id);
+            const has_children = dirHasSubdirs(self.io, full_path);
+            var obj: Json.ObjectMap = .{};
+            obj.put(a, "name", .{ .string = name }) catch return oomError(out, a, id);
+            obj.put(a, "path", .{ .string = full_path }) catch return oomError(out, a, id);
+            obj.put(a, "hasChildren", .{ .bool = has_children }) catch return oomError(out, a, id);
+            dirs.append(.{ .object = obj }) catch return oomError(out, a, id);
+        }
+
+        var result: Json.ObjectMap = .{};
+        result.put(a, "home", .{ .string = normalized_home }) catch return oomError(out, a, id);
+        result.put(a, "path", .{ .string = normalized_target }) catch return oomError(out, a, id);
+        result.put(a, "dirs", .{ .array = dirs }) catch return oomError(out, a, id);
         try sendResult(out, a, id, .{ .object = result });
     }
 
@@ -461,14 +824,27 @@ pub const Server = struct {
             return;
         };
 
+        // 归档状态先于“已加载”短路检查：已加载过的会话被归档后，load 也必须拒绝。
+        const parsed_id = std.fmt.parseInt(u64, session_id, 10) catch {
+            try sendError(out, a, id, -32602, "session/load: unknown sessionId");
+            return;
+        };
+        const archived = scheduler.isArchived(parsed_id) catch |err| switch (err) {
+            error.SessionNotFound => {
+                try sendError(out, a, id, -32602, "session/load: unknown sessionId");
+                return;
+            },
+            else => return fail(out, a, id, err),
+        };
+        if (archived) {
+            try sendError(out, a, id, -32602, "session/load: session is archived");
+            return;
+        }
+
         // 已经在本进程里加载过：客户端本来就有这份历史，不用再回放。
         const agent_id = blk: {
             if (self.sessions.get(session_id)) |existing| break :blk existing;
 
-            const parsed_id = std.fmt.parseInt(u64, session_id, 10) catch {
-                try sendError(out, a, id, -32602, "session/load: unknown sessionId");
-                return;
-            };
             // 必须真的存在历史；否则「加载」会静默变成新建，还会为客户端指定的
             // 任意 id 创建历史记录。
             scheduler.restoreExisting(parsed_id) catch |err| switch (err) {
@@ -541,6 +917,18 @@ pub const Server = struct {
             try sendError(out, a, id, -32602, "session/prompt: unknown sessionId");
             return;
         };
+        // 归档会话不接受新 turn；恢复是显式动作。
+        const archived = scheduler.isArchived(agent_id) catch |err| switch (err) {
+            error.SessionNotFound => {
+                try sendError(out, a, id, -32602, "session/prompt: unknown sessionId");
+                return;
+            },
+            else => return fail(out, a, id, err),
+        };
+        if (archived) {
+            try sendError(out, a, id, -32602, "session/prompt: session is archived");
+            return;
+        }
 
         const text = extractPrompt(a, params) catch |err| switch (err) {
             error.MissingPrompt => return sendError(out, a, id, -32602, "session/prompt: prompt is required"),
@@ -617,6 +1005,7 @@ pub const Server = struct {
 /// 与主线程的帧输出通过 Server.write_mutex 串行化。
 fn turnWorker(turn: *RunningTurn) void {
     const self = turn.server;
+    defer turn.done.store(true, .release);
 
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
@@ -627,9 +1016,6 @@ fn turnWorker(turn: *RunningTurn) void {
         .model = .{ .context = &observer, .onDelta = SessionObserver.onDelta },
         .tool = .{ .context = &observer, .onEvent = SessionObserver.onToolEvent },
     }, .{ .cancel = &turn.cancel });
-
-    // 收尾顺序：先发结果帧，再标记完成（主线程 reap 时 join 并释放）。
-    defer turn.done.store(true, .release);
 
     const request_value = turn.request_id.toValue(a) catch .null;
 
@@ -652,6 +1038,9 @@ fn turnWorker(turn: *RunningTurn) void {
         fail(turn.out, a, request_value, err) catch {};
         return;
     };
+    // 列表/读取请求可能紧接终态响应到达；先发布完成标记，
+    // 主线程随后通过 join 回收 worker。
+    turn.done.store(true, .release);
 
     var result: Json.ObjectMap = .{};
     result.put(a, "stopReason", .{ .string = stop_reason }) catch return;
@@ -713,10 +1102,11 @@ fn toolKind(name: []const u8) []const u8 {
 }
 
 /// tool_call 的 title 里塞一版短参数，长参数截断，避免整帧过长。
-const title_preview_bytes: usize = 120;
+/// 单位是 UTF-8 字节；120 字节足以显示常用路径或命令的首段。
+const title_preview_byte_budget: usize = 120;
 
 fn previewArg(arguments: []const u8) []const u8 {
-    return arguments[0..@min(arguments.len, title_preview_bytes)];
+    return arguments[0..@min(arguments.len, title_preview_byte_budget)];
 }
 
 fn sendResult(out: Out, a: std.mem.Allocator, id: Value, result: Value) !void {
@@ -765,6 +1155,7 @@ fn oomError(out: Out, a: std.mem.Allocator, id: Value) !void {
 fn errorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.SessionNotFound => "session not found",
+        error.SessionNotArchived => "session is not archived",
         error.AgentExists => "agent already registered",
         error.IdSpaceExhausted => "no free agent id",
         error.OutOfMemory => "out of memory",
@@ -782,6 +1173,74 @@ fn stringParam(params: Value, key: []const u8) ?[]const u8 {
         .string => |s| s,
         else => null,
     };
+}
+
+/// 可选布尔参数；非布尔按缺省处理。
+fn boolParam(params: Value, key: []const u8) ?bool {
+    if (params != .object) return null;
+    const value = params.object.get(key) orelse return null;
+    return switch (value) {
+        .bool => |enabled| enabled,
+        else => null,
+    };
+}
+
+/// 可选整数参数；非整数按缺省处理。
+fn intParam(params: Value, key: []const u8) ?i64 {
+    if (params != .object) return null;
+    const value = params.object.get(key) orelse return null;
+    return switch (value) {
+        .integer => |number| number,
+        else => null,
+    };
+}
+
+fn parseSessionId(session_id: []const u8) ?u64 {
+    return std.fmt.parseInt(u64, session_id, 10) catch null;
+}
+
+fn isPathWithin(path: []const u8, root: []const u8) bool {
+    if (std.mem.eql(u8, path, root)) return true;
+    if (std.mem.eql(u8, root, "/")) return path.len > 0 and path[0] == '/';
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    return path.len > root.len and path[root.len] == '/';
+}
+
+fn dirHasSubdirs(io: std.Io, path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (entry.kind != .directory) continue;
+        if (entry.name.len > 0 and entry.name[0] == '.') continue;
+        return true;
+    }
+    return false;
+}
+
+/// 会话列表状态枚举。
+pub const SessionStatus = enum {
+    idle,
+    running,
+    /// 阻塞态占位：未来与 ask 工具（等待用户输入/权限审批）结合时触发，当前不实现具体触发逻辑。
+    blocked,
+    completed,
+    cancelled,
+    failed,
+    max_iters,
+    archived,
+};
+
+/// 列表里的状态是快照：归档优先，其次在途 turn，再取最后停止原因。
+/// `.blocked` 未来在接入 ask 工具挂起状态时在此判定。
+fn sessionStatus(self: *Server, session: SessionSummary) []const u8 {
+    if (session.archived) return @tagName(SessionStatus.archived);
+    if (self.running.contains(session.id)) return @tagName(SessionStatus.running);
+    if (session.last_stop) |stop| {
+        if (std.meta.stringToEnum(SessionStatus, stop)) |parsed| return @tagName(parsed);
+        return stop;
+    }
+    return @tagName(SessionStatus.idle);
 }
 
 /// 只接受 text 内容块；resource_link 等暂不支持。空提示词报错。
@@ -1082,17 +1541,22 @@ test "session/list：返回 sessionId + cwd，支持 cwd 过滤与能力声明" 
     try f.storage.appendTurn(5, &records);
     try f.scheduler.setCwd(3, "/tmp/alpha");
     try f.scheduler.setCwd(5, "/tmp/beta");
+    // 列表按最近活动倒序；固定时间戳让断言不依赖追加顺序与毫秒精度。
+    try f.storage.conn.exec("UPDATE sessions SET last_active_at = 1000 WHERE id = 3");
+    try f.storage.conn.exec("UPDATE sessions SET last_active_at = 2000 WHERE id = 5");
 
-    // 不过滤：两个都列，升序，且都是 SessionInfo 必填的 sessionId + cwd。
+    // 不过滤：两个都列，最近活动在前，且都带 SessionInfo 必填的 sessionId + cwd。
     const out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\"}");
     defer std.testing.allocator.free(out);
     const parsed = try expectJson(out, a);
     const listed = parsed.object.get("result").?.object.get("sessions").?.array;
     try std.testing.expectEqual(@as(usize, 2), listed.items.len);
-    try std.testing.expectEqualStrings("3", listed.items[0].object.get("sessionId").?.string);
-    try std.testing.expectEqualStrings("/tmp/alpha", listed.items[0].object.get("cwd").?.string);
-    try std.testing.expectEqualStrings("5", listed.items[1].object.get("sessionId").?.string);
-    try std.testing.expectEqualStrings("/tmp/beta", listed.items[1].object.get("cwd").?.string);
+    try std.testing.expectEqualStrings("5", listed.items[0].object.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("/tmp/beta", listed.items[0].object.get("cwd").?.string);
+    try std.testing.expectEqualStrings("idle", listed.items[0].object.get("status").?.string);
+    try std.testing.expectEqualStrings("3", listed.items[1].object.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("/tmp/alpha", listed.items[1].object.get("cwd").?.string);
+    try std.testing.expectEqual(false, listed.items[1].object.get("archived").?.bool);
 
     // cwd 过滤：只留匹配的那个。
     const filtered_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{\"cwd\":\"/tmp/beta\"}}");
@@ -1123,6 +1587,149 @@ test "session/list：cwd 未落盘的会话跳过，不进列表" {
     const parsed = try expectJson(out, a);
     const listed = parsed.object.get("result").?.object.get("sessions").?.array;
     try std.testing.expectEqual(@as(usize, 0), listed.items.len);
+}
+
+test "session/rename：标题进入 session/list" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const records = [_]Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+    };
+    try f.storage.appendTurn(1, &records);
+    try f.scheduler.setCwd(1, "/tmp/title");
+
+    const renamed_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/rename\",\"params\":{\"sessionId\":\"1\",\"title\":\"Fix bug\"}}");
+    defer std.testing.allocator.free(renamed_out);
+    const renamed = try expectJson(renamed_out, a);
+    try std.testing.expect(renamed.object.get("result") != null);
+
+    const list_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\"}");
+    defer std.testing.allocator.free(list_out);
+    const listed = (try expectJson(list_out, a)).object.get("result").?.object.get("sessions").?.array;
+    try std.testing.expectEqual(@as(usize, 1), listed.items.len);
+    try std.testing.expectEqualStrings("Fix bug", listed.items[0].object.get("title").?.string);
+}
+
+test "session/archive：未归档不可删除，归档后 prompt/load 被拒绝，可恢复再删除" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const records = [_]Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+    };
+    try f.storage.appendTurn(1, &records);
+    try f.scheduler.setCwd(1, "/tmp/archive");
+
+    // 先成功加载，让 ACP 的 sessionId -> agentId 映射存在；后续 prompt 才能走到归档检查。
+    // load 会先回放 session/update 帧，再发 result，因此逐行解析而不是整段当单个 JSON。
+    const loaded_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/load\",\"params\":{\"sessionId\":\"1\",\"cwd\":\"/tmp/archive\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(loaded_out);
+    var load_saw_result = false;
+    var load_lines = std.mem.splitScalar(u8, loaded_out, '\n');
+    while (load_lines.next()) |line| {
+        if (line.len == 0) continue;
+        const frame = try expectJson(line, a);
+        if (frame.object.get("result") != null) load_saw_result = true;
+    }
+    try std.testing.expect(load_saw_result);
+
+    const early_delete = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/delete\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(early_delete);
+    const early_error = (try expectJson(early_delete, a)).object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32602), early_error.get("code").?.integer);
+    try std.testing.expectEqualStrings("session/delete: session is not archived", early_error.get("message").?.string);
+
+    const archived_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/archive\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(archived_out);
+    try std.testing.expect((try expectJson(archived_out, a)).object.get("result") != null);
+
+    const list_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{\"archived\":true}}");
+    defer std.testing.allocator.free(list_out);
+    const listed = (try expectJson(list_out, a)).object.get("result").?.object.get("sessions").?.array;
+    try std.testing.expectEqual(@as(usize, 1), listed.items.len);
+    try std.testing.expectEqualStrings("archived", listed.items[0].object.get("status").?.string);
+
+    const prompt_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}");
+    defer std.testing.allocator.free(prompt_out);
+    const prompt_error = (try expectJson(prompt_out, a)).object.get("error").?.object;
+    try std.testing.expectEqualStrings("session/prompt: session is archived", prompt_error.get("message").?.string);
+
+    const load_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/load\",\"params\":{\"sessionId\":\"1\",\"cwd\":\"/tmp/archive\",\"mcpServers\":[]}}");
+    defer std.testing.allocator.free(load_out);
+    const load_error = (try expectJson(load_out, a)).object.get("error").?.object;
+    try std.testing.expectEqualStrings("session/load: session is archived", load_error.get("message").?.string);
+
+    const unarchived_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/unarchive\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(unarchived_out);
+    try std.testing.expect((try expectJson(unarchived_out, a)).object.get("result") != null);
+
+    const archived_again = try f.call("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/archive\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(archived_again);
+    const deleted_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/delete\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(deleted_out);
+    try std.testing.expect((try expectJson(deleted_out, a)).object.get("result") != null);
+    try std.testing.expect(!try f.storage.hasHistory(1));
+}
+
+test "session/history：只返回文本记录" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const records = [_]Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "hi" } },
+        .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .reasoning = "think" } },
+        .{ .id = 3, .parent_id = 2, .turn_id = 1, .part = .{ .assistant = "hello" } },
+        .{ .id = 4, .parent_id = 3, .turn_id = 1, .part = .{ .turn_end = .completed } },
+    };
+    try f.storage.appendTurn(1, &records);
+
+    const out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/history\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(out);
+    const messages = (try expectJson(out, a)).object.get("result").?.object.get("messages").?.array;
+    try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    try std.testing.expectEqualStrings("input", messages.items[0].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("hi", messages.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("reasoning", messages.items[1].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("assistant", messages.items[2].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("hello", messages.items[2].object.get("text").?.string);
+}
+
+test "workspace/create 与 workspace/list" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const created_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/create\",\"params\":{\"path\":\"/tmp/kymido-ws\",\"title\":\"Demo\"}}");
+    defer std.testing.allocator.free(created_out);
+    const created = (try expectJson(created_out, a)).object.get("result").?.object;
+    try std.testing.expectEqualStrings("/tmp/kymido-ws", created.get("path").?.string);
+    try std.testing.expectEqualStrings("Demo", created.get("title").?.string);
+
+    const list_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/list\"}");
+    defer std.testing.allocator.free(list_out);
+    const workspaces = (try expectJson(list_out, a)).object.get("result").?.object.get("workspaces").?.array;
+    try std.testing.expectEqual(@as(usize, 1), workspaces.items.len);
+    try std.testing.expectEqualStrings("Demo", workspaces.items[0].object.get("title").?.string);
 }
 
 test "extractPrompt 合并 text 块并忽略非 text" {
@@ -1371,4 +1978,125 @@ test "turn 已完成但 reap 未跑时，下一个 prompt 不被僵尸条目挡�
 
     f.server.joinAll();
     try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+}
+
+test "session/list reaps a finished turn before reporting status" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}");
+    defer std.testing.allocator.free(new_out);
+
+    var prompt_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer prompt_out.deinit();
+    const out = Out{ .writer = &prompt_out.writer, .mutex = &f.server.write_mutex, .io = f.server.io };
+    try f.server.handleLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}", out);
+
+    const turn = f.server.running.get(1) orelse return error.TestUnexpectedResult;
+    while (!turn.done.load(.acquire)) std.Thread.yield() catch {};
+    try std.testing.expectEqual(@as(usize, 1), f.server.running.count());
+
+    const list_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}");
+    defer std.testing.allocator.free(list_out);
+    const sessions = (try expectJson(list_out, a)).object.get("result").?.object.get("sessions").?.array.items;
+    try std.testing.expectEqualStrings("completed", sessions[0].object.get("status").?.string);
+    try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+}
+
+test "workspace/dirs 仅返回子目录并限制在 home_dir 内" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "alpha/nested");
+    try tmp.dir.createDir(std.testing.io, "beta", .default_dir);
+    try tmp.dir.createDir(std.testing.io, ".hidden", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "ignored" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    f.server.home_dir = home_path;
+
+    const root_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/dirs\",\"params\":{}}");
+    defer std.testing.allocator.free(root_out);
+    const root_res = (try expectJson(root_out, a)).object.get("result").?.object;
+    try std.testing.expectEqualStrings(home_path, root_res.get("home").?.string);
+    const dirs = root_res.get("dirs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), dirs.len);
+    try std.testing.expectEqualStrings("alpha", dirs[0].object.get("name").?.string);
+    try std.testing.expect(dirs[0].object.get("hasChildren").?.bool);
+    try std.testing.expectEqualStrings("beta", dirs[1].object.get("name").?.string);
+    try std.testing.expect(!dirs[1].object.get("hasChildren").?.bool);
+
+    const escape_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/dirs\",\"params\":{\"path\":\"/etc\"}}");
+    defer std.testing.allocator.free(escape_out);
+    try std.testing.expect(std.mem.indexOf(u8, escape_out, "\"error\"") != null);
+}
+
+test "session/read 将非运行终态清除为 idle" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}");
+    defer std.testing.allocator.free(new_out);
+    const prompt_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}");
+    defer std.testing.allocator.free(prompt_out);
+
+    const before = try f.call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}");
+    defer std.testing.allocator.free(before);
+    const before_status = (try expectJson(before, a)).object.get("result").?.object.get("sessions").?.array.items[0].object.get("status").?.string;
+    try std.testing.expectEqualStrings("completed", before_status);
+
+    const read_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/read\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(read_out);
+
+    const after = try f.call("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/list\",\"params\":{}}");
+    defer std.testing.allocator.free(after);
+    const after_status = (try expectJson(after, a)).object.get("result").?.object.get("sessions").?.array.items[0].object.get("status").?.string;
+    try std.testing.expectEqualStrings("idle", after_status);
+}
+
+test "session/history 返回 tool_call 与 tool_result 记录" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const new_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}");
+    defer std.testing.allocator.free(new_out);
+
+    const records = [_]Record{
+        .{ .id = 1, .parent_id = null, .turn_id = 1, .part = .{ .input = "check" } },
+        .{ .id = 2, .parent_id = 1, .turn_id = 1, .part = .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.txt\"}" } } },
+        .{ .id = 3, .parent_id = 2, .turn_id = 1, .part = .{ .tool_result = .{ .call_id = "c1", .output = "ok", .failed = false } } },
+        .{ .id = 4, .parent_id = 3, .turn_id = 1, .part = .{ .assistant = "done" } },
+        .{ .id = 5, .parent_id = 4, .turn_id = 1, .part = .{ .turn_end = .completed } },
+    };
+    try f.storage.appendTurn(1, &records);
+
+    const hist_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/history\",\"params\":{\"sessionId\":\"1\"}}");
+    defer std.testing.allocator.free(hist_out);
+    const msgs = (try expectJson(hist_out, a)).object.get("result").?.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    try std.testing.expectEqualStrings("tool_call", msgs[1].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("c1", msgs[1].object.get("toolCallId").?.string);
+    try std.testing.expectEqualStrings("tool_result", msgs[2].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("ok", msgs[2].object.get("toolOutput").?.string);
 }

@@ -9,6 +9,7 @@ const Config = @import("root.zig");
 
 pub const base_url = "KYMIDO_BASE_URL";
 pub const api_key_env = "KYMIDO_API_KEY_ENV";
+pub const models = "KYMIDO_MODELS";
 pub const max_iters = "KYMIDO_MAX_ITERS";
 pub const context_window_tokens = "KYMIDO_CONTEXT_WINDOW";
 pub const context_ratio_reduce = "KYMIDO_CONTEXT_RATIO_REDUCE";
@@ -68,7 +69,15 @@ pub fn load(allocator: std.mem.Allocator, environ: std.process.Environ) !Config.
                     else => unreachable,
                 }
             },
-            .models => {}, // 列表只从 ZON 配
+            .models => {
+                var list: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.splitScalar(u8, value, ',');
+                while (it.next()) |item| {
+                    const trimmed = std.mem.trim(u8, item, " \t\r\n");
+                    if (trimmed.len > 0) try list.append(allocator, trimmed);
+                }
+                if (list.items.len > 0) p.models = try list.toOwnedSlice(allocator);
+            },
         }
     }
     return p;
