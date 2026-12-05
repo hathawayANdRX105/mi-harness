@@ -450,7 +450,7 @@ pub const Server = struct {
         try caps.put(a, "promptCapabilities", .{ .object = prompt_caps });
 
         var info: Json.ObjectMap = .{};
-        try info.put(a, "name", .{ .string = "kymido-harness" });
+        try info.put(a, "name", .{ .string = "mi-harness" });
         try info.put(a, "version", .{ .string = "0.0.0" });
 
         var result: Json.ObjectMap = .{};

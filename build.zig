@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_module.linkSystemLibrary("sqlite3", .{});
     exe_module.linkSystemLibrary("zstd", .{});
-    const exe = b.addExecutable(.{ .name = "kymido", .root_module = exe_module });
+    const exe = b.addExecutable(.{ .name = "mi-harness", .root_module = exe_module });
     b.installArtifact(exe);
 
     const run_exe = b.addRunArtifact(exe);
@@ -33,7 +33,7 @@ pub fn build(b: *std.Build) void {
 
     // 集成测试根：tests/live.zig 连真实端点（默认 skip，KYMIDO_LIVE=1 才跑）。
     // 单列一个测试目标而不是塞进 src/：集成测试是使用方，通过命名模块
-    // kymido 引用 src/ 的类型，依赖方向与生产代码一致（tests → src）。
+    // mi_harness 引用 src/ 的类型，依赖方向与生产代码一致（tests → src）。
     const lib_module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
     });
     live_module.linkSystemLibrary("sqlite3", .{});
     live_module.linkSystemLibrary("zstd", .{});
-    live_module.addImport("kymido", lib_module);
+    live_module.addImport("mi_harness", lib_module);
     const live_tests = b.addTest(.{ .root_module = live_module });
     const run_live_tests = b.addRunArtifact(live_tests);
 

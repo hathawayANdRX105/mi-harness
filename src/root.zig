@@ -6,8 +6,8 @@
 //! 为什么不是 `main.zig`：`main.zig` 是可执行文件入口，测试根一旦放进去，
 //! 跑测试就等于编译整个 exe；两者职责不同，分开更清楚。
 //!
-//! 同时这里也是 `tests/live.zig`（集成测试）通过命名模块 `kymido` 引用的
-//! 模块根：集成测试在 tests/ 目录下，通过 `@import("kymido")` 拿到 src/
+//! 同时这里也是 `tests/live.zig`（集成测试）通过命名模块 `mi_harness` 引用的
+//! 模块根：集成测试在 tests/ 目录下，通过 `@import("mi_harness")` 拿到 src/
 //! 的类型，不必把测试文件塞进 src/。需要对外暴露什么类型就在下面补一行。
 
 pub const Model = @import("model.zig").Model;

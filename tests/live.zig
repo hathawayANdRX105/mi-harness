@@ -21,17 +21,17 @@
 //! 显示 "run test cached"，说明沿用了上一次的结果；删除 .zig-cache 或
 //! 修改本文件内容后才会真正重跑。
 //! 想看完整协议帧（含思维链分片），用 ACP 模式更直观：
-//!   KYMIDO_HOME=$(mktemp -d) KYMIDO_CONFIG_CONTENT='...' ./zig-out/bin/kymido --acp
+//!   KYMIDO_HOME=$(mktemp -d) KYMIDO_CONFIG_CONTENT='...' ./zig-out/bin/mi-harness --acp
 
 const std = @import("std");
-const kymido = @import("kymido");
+const mi_harness = @import("mi_harness");
 
-const Model = kymido.Model;
-const OpenAiModel = kymido.OpenAiModel;
-const Scheduler = kymido.Scheduler;
-const Storage = kymido.Storage;
-const tool = kymido.tool;
-const env = kymido.env;
+const Model = mi_harness.Model;
+const OpenAiModel = mi_harness.OpenAiModel;
+const Scheduler = mi_harness.Scheduler;
+const Storage = mi_harness.Storage;
+const tool = mi_harness.tool;
+const env = mi_harness.env;
 
 const io = std.testing.io;
 
@@ -253,10 +253,10 @@ test "live：一个完整 turn，模型调用 read 读文件" {
 
 // ---- 上下文压缩：分阶段 live 校验（~100k 字符历史，beam） ----
 
-const Context = kymido.context;
-const Agent = kymido.Agent;
-const Record = kymido.Record;
-const Part = kymido.Part;
+const Context = mi_harness.context;
+const Agent = mi_harness.Agent;
+const Record = mi_harness.Record;
+const Part = mi_harness.Part;
 
 fn liveFill(allocator: std.mem.Allocator, n: usize, ch: u8) ![]u8 {
     const buffer = try allocator.alloc(u8, n);

@@ -1,13 +1,13 @@
-# kymido-harness
+# mi-harness
 
 ACP agent harness：JSON-RPC over stdio 服务加 CLI 入口。本地仓无远端无 CI，本地提交即交接。
 
 ## 构建与运行
 
 ```bash
-zig build                  # 生成 zig-out/bin/kymido
+zig build                  # 生成 zig-out/bin/mi-harness
 zig build run              # CLI 单次 turn
-./zig-out/bin/kymido --acp # ACP 服务端，stdin/stdout 收发 JSON-RPC
+./zig-out/bin/mi-harness --acp # ACP 服务端，stdin/stdout 收发 JSON-RPC
 zig build test             # 单元测试 + live 测试（live 默认 skip）
 ```
 
@@ -32,7 +32,7 @@ tests/
 
 ## Agent 状态机
 
-核心设计见 [docs/agent-fsm.md](docs/agent-fsm.md)：Agent 是会话聚合根与单并发执行单元，状态平铺在 Agent 上；Turn 只保留 turn_id/cancel/started_at 等载体字段；Scheduler 只做全局并发准入门，不实现 FSM。
+核心设计见 [docs/agent_fsm.md](docs/agent_fsm.md)：Agent 是会话聚合根与单并发执行单元，状态平铺在 Agent 上；Turn 只保留 turn_id/cancel/started_at 等载体字段；Scheduler 只做全局并发准入门，不实现 FSM。
 
 ## 会话与归档
 

@@ -1,6 +1,6 @@
 # Agent 状态机
 
-本文记录 `kymido-harness` 的会话状态机边界。核心结论：**Agent 是会话聚合根与单并发执行单元，Scheduler 只做全局并发调度，Turn 只是执行载体。**
+本文记录 `mi-harness` 的会话状态机边界。核心结论：**Agent 是会话聚合根与单并发执行单元，Scheduler 只做全局并发调度，Turn 只是执行载体。**
 
 ## 1. 职责边界
 
