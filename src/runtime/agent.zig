@@ -16,6 +16,96 @@ pub const StopReason = union(enum) {
     failed: []const u8,
 };
 
+/// Agent 的会话状态。Turn 只是 `active_turn` 的执行载体，不拥有状态。
+pub const AgentState = enum {
+    idle,
+    preparing,
+    modeling,
+    tooling,
+    cancelling,
+    persisting,
+    archived,
+};
+
+/// 驱动 Agent 状态转移的事件。状态本身被动，事件由 runtime/ACP 适配器送入。
+pub const AgentEvent = union(enum) {
+    prompt_received,
+    prepared,
+    model_delta,
+    model_response: struct { has_tool_calls: bool },
+    tool_result,
+    cancel_requested,
+    turn_stopped,
+    persist_done,
+    persist_failed,
+    archive_requested,
+    unarchive_requested,
+};
+
+/// 纯转移表：返回 null 表示当前状态下该事件非法。
+pub fn transition(state: AgentState, event: AgentEvent) ?AgentState {
+    return switch (state) {
+        .idle => switch (event) {
+            .prompt_received => .preparing,
+            .archive_requested => .archived,
+            else => null,
+        },
+        .preparing => switch (event) {
+            .prepared => .modeling,
+            .cancel_requested => .cancelling,
+            .turn_stopped => .persisting,
+            else => null,
+        },
+        .modeling => switch (event) {
+            .model_delta => .modeling,
+            .model_response => |response| if (response.has_tool_calls) .tooling else .persisting,
+            .cancel_requested => .cancelling,
+            .turn_stopped => .persisting,
+            else => null,
+        },
+        .tooling => switch (event) {
+            .tool_result => .modeling,
+            .cancel_requested => .cancelling,
+            .turn_stopped => .persisting,
+            else => null,
+        },
+        .cancelling => switch (event) {
+            .turn_stopped => .persisting,
+            else => null,
+        },
+        .persisting => switch (event) {
+            .persist_done, .persist_failed => .idle,
+            else => null,
+        },
+        .archived => switch (event) {
+            .unarchive_requested => .idle,
+            else => null,
+        },
+    };
+}
+
+/// 当前 turn 的执行载体。它不保存状态；状态在 Agent 上。
+pub const ActiveTurn = struct {
+    id: u64,
+    cancel: std.atomic.Value(bool) = .{ .raw = false },
+    /// 由外层设置；当前取 0 表示未记录时间。
+    started_at: i64 = 0,
+};
+
+/// 会话元数据的运行时缓存；持久化仍由 Storage 负责。
+pub const SessionMeta = struct {
+    title: ?[]u8 = null,
+    archived: bool = false,
+    workspace_id: ?u64 = null,
+    last_active_at: ?i64 = null,
+};
+
+pub const Snapshot = struct {
+    state: AgentState,
+    last_outcome: ?StopReason,
+    archived: bool,
+};
+
 /// 压缩检查点：`id ≤ until` 的记录已由 `text` 摘要取代（发送视图跳过，
 /// 落盘记录全量保留）。
 pub const Summary = struct {
@@ -74,6 +164,15 @@ pub const Agent = struct {
     allocator: ?std.mem.Allocator = null,
     /// 压缩策略参数；默认值即可，测试注入小窗口验证触发。
     context_options: Context.Options = .initial,
+    /// 会话工作目录；由 Scheduler 在 session/new/load 时写入。
+    cwd: ?[]u8 = null,
+    /// 会话元数据缓存；持久化事实仍以 Storage 为准。
+    meta: SessionMeta = .{},
+    state: AgentState = .idle,
+    /// 最近一次 turn 的终态；不是 AgentState 的一部分。
+    last_outcome: ?StopReason = null,
+    /// 当前 turn 载体；非空表示有 turn 正在执行或等待持久化。
+    active_turn: ?ActiveTurn = null,
 
     pub fn restore(allocator: std.mem.Allocator, id: u64, records: []Record) Agent {
         var next_id: u64 = 1;
@@ -96,6 +195,101 @@ pub const Agent = struct {
         const allocator = self.allocator orelse return;
         for (self.records.items) |record| deinitPart(allocator, record.part);
         self.records.deinit(allocator);
+        if (self.cwd) |cwd| allocator.free(cwd);
+        self.cwd = null;
+        if (self.meta.title) |title| allocator.free(title);
+        self.meta.title = null;
+    }
+
+    pub fn setCwd(self: *Agent, cwd: []const u8) !void {
+        const allocator = self.allocator orelse return error.OutOfMemory;
+        const owned = try allocator.dupe(u8, cwd);
+        if (self.cwd) |old| allocator.free(old);
+        self.cwd = owned;
+    }
+
+    pub fn setTitle(self: *Agent, title: []const u8) !void {
+        const allocator = self.allocator orelse return error.OutOfMemory;
+        const owned = if (title.len == 0) null else try allocator.dupe(u8, title);
+        if (self.meta.title) |old| allocator.free(old);
+        self.meta.title = owned;
+    }
+
+    pub fn setArchived(self: *Agent, archived: bool) void {
+        self.meta.archived = archived;
+        if (archived) {
+            self.state = .archived;
+        } else if (self.state == .archived) {
+            self.state = .idle;
+        }
+    }
+
+    /// 接受一个事件并推进状态；非法事件返回 null 且不改变状态。
+    pub fn step(self: *Agent, event: AgentEvent) ?AgentState {
+        const next = transition(self.state, event) orelse return null;
+        self.state = next;
+        return next;
+    }
+
+    /// `applyEvent` 是测试/兼容别名；控制流统一走 `step`。
+    pub fn applyEvent(self: *Agent, event: AgentEvent) ?AgentState {
+        return self.step(event);
+    }
+
+    /// 开始一个新 turn。Agent 单并发：只有 idle 能进入 preparing。
+    pub fn beginTurn(self: *Agent) !u64 {
+        if (self.state != .idle) return error.Busy;
+        const turn_id = self.next_turn_id;
+        self.next_turn_id += 1;
+        self.active_turn = .{ .id = turn_id };
+        if (self.step(.prompt_received) == null) return error.InvalidState;
+        return turn_id;
+    }
+
+    /// 持久化成功后回到 idle，并把终态写入 last_outcome。
+    pub fn finishTurn(self: *Agent, reason: StopReason) void {
+        self.last_outcome = reason;
+        self.active_turn = null;
+        _ = self.step(.persist_done);
+    }
+
+    /// 持久化失败后也回到 idle；active_turn 必须清空，避免永久 Busy。
+    pub fn failPersist(self: *Agent, reason: StopReason) void {
+        self.last_outcome = reason;
+        self.active_turn = null;
+        _ = self.step(.persist_failed);
+    }
+
+    pub fn cancel(self: *Agent) bool {
+        if (self.active_turn) |*turn| {
+            turn.cancel.store(true, .release);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn turnCancelled(self: *const Agent) bool {
+        if (self.active_turn) |turn| return turn.cancel.load(.acquire);
+        return false;
+    }
+
+    /// 在写入任何记录前取消：直接回到 idle，不产生空 turn 或半截 summary。
+    pub fn abortTurn(self: *Agent, reason: StopReason) void {
+        self.last_outcome = reason;
+        self.active_turn = null;
+        self.state = .idle;
+    }
+
+    pub fn acknowledge(self: *Agent) void {
+        self.last_outcome = null;
+    }
+
+    pub fn snapshot(self: *const Agent) Snapshot {
+        return .{
+            .state = self.state,
+            .last_outcome = self.last_outcome,
+            .archived = self.meta.archived,
+        };
     }
 
     pub fn append(self: *Agent, turn_id: u64, part: Part) std.mem.Allocator.Error!void {
@@ -123,76 +317,149 @@ pub const Agent = struct {
         }
     }
 
-    /// 一个 turn：请求 -> 有工具调用就执行 -> 重复，直到模型停止或用完迭代预算。
-    /// `observer` 可选：把模型增量与工具事件实时交给上层（ACP 写帧、CLI 打印）。
-    /// `env` 是工具执行环境（cwd 等），来自调度层。
-    /// 循环本身不变——流式是观察，不是控制流。
+    /// 一个 turn：以 AgentState 驱动的显式事件循环。
+    /// 每个状态分支只产生一个事件并交给 `step`，由转移表决定下一状态；
+    /// 模型/工具的阻塞调用是状态的 entry action，不另建第二套 Turn 状态。
     pub fn run(self: *Agent, model: *const Model, tools: []const Tool, input: []const u8, max_iters: u32, observer: Observer, control: Control, env: Tool.Env) StopReason {
         const allocator = self.allocator orelse return .{ .failed = "no allocator" };
-        const turn_id = self.next_turn_id;
+        const start_len = self.records.items.len;
+        // 主线程可以先通过 Scheduler.tryStartAgentTurn 原子占用 Agent；
+        // 直接调用 run 时仍然自行 beginTurn。
+        const turn_id = if (self.state == .preparing and self.active_turn != null)
+            self.active_turn.?.id
+        else
+            self.beginTurn() catch |err| return .{ .failed = @errorName(err) };
 
-        self.next_turn_id += 1;
-        // 压缩前先查取消：本轮还没落任何记录，直接返回，不产生只有 turn_end
-        // 的空 turn（currentTurnStart/cutForTurns 都以 .input 为 turn 起点）。
-        if (control.cancelled()) return .cancelled;
-
-        // 压缩在 input 追加之前：切点按「已完成的 turn」算，待发送 input 只计入
-        // 触发占比。压缩失败不阻塞对话（pi-from-scratch 同款安全默认）：
-        // 只有取消终止 turn，其余错误记录后按原历史继续。
-        _ = Context.compactIfNeeded(allocator, model, self, turn_id, Context.estimateTokens(input), self.context_options, control) catch |err| switch (err) {
-            error.Cancelled => return .cancelled,
-            else => blk: {
-                std.debug.print("compact: {s}\n", .{@errorName(err)});
-                break :blk false;
-            },
-        };
-        self.append(turn_id, .{ .input = input }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
-
+        var terminal: ?StopReason = null;
+        var has_input = false;
         var iter: u32 = 0;
-        while (iter < max_iters) : (iter += 1) {
-            if (control.cancelled()) return self.failTurn(turn_id, .cancelled);
+        var response_holder: ?Model.Response = null;
+        defer if (response_holder) |response| response.deinit(allocator);
 
-            const response = model.request(allocator, .{
-                .history = self.records.items,
-                .sink = observer.model,
-                .cancel = control.cancel,
-                .system = system_prompt,
-                .tools = tools,
-                .context_options = self.context_options,
-            }) catch |err| switch (err) {
-                // 流式读循环里的取消：不再继续，按 cancelled 收尾。
-                error.Cancelled => return self.failTurn(turn_id, .cancelled),
-                else => return self.failTurn(turn_id, .{ .failed = @errorName(err) }),
-            };
-            defer response.deinit(allocator);
+        while (true) {
+            switch (self.state) {
+                .preparing => {
+                    if (control.cancelled() or self.turnCancelled()) {
+                        self.rollbackTo(start_len);
+                        self.abortTurn(.cancelled);
+                        return .cancelled;
+                    }
+                    _ = Context.compactIfNeeded(allocator, model, self, turn_id, Context.estimateTokens(input), self.context_options, control) catch |err| switch (err) {
+                        error.Cancelled => {
+                            self.rollbackTo(start_len);
+                            self.abortTurn(.cancelled);
+                            return .cancelled;
+                        },
+                        else => blk: {
+                            std.debug.print("compact: {s}\n", .{@errorName(err)});
+                            break :blk false;
+                        },
+                    };
+                    self.append(turn_id, .{ .input = input }) catch |err| {
+                        terminal = .{ .failed = @errorName(err) };
+                        _ = self.step(.turn_stopped);
+                        continue;
+                    };
+                    has_input = true;
+                    _ = self.step(.prepared);
+                },
+                .modeling => {
+                    if (control.cancelled() or self.turnCancelled()) {
+                        terminal = .cancelled;
+                        _ = self.step(.cancel_requested);
+                        continue;
+                    }
+                    if (iter >= max_iters) {
+                        terminal = .max_iters;
+                        _ = self.step(.turn_stopped);
+                        continue;
+                    }
+                    iter += 1;
 
-            if (response.reasoning) |reasoning| {
-                self.append(turn_id, .{ .reasoning = reasoning }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
-            }
-            // 空 assistant 文本不落盘；tool_calls 由 model 回放时合并成一条 assistant 消息。
-            if (response.text.len != 0) {
-                self.append(turn_id, .{ .assistant = response.text }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
-            }
-            for (response.tool_calls) |call| self.append(turn_id, .{ .tool_call = call }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
+                    const response = model.request(allocator, .{
+                        .history = self.records.items,
+                        .sink = observer.model,
+                        .cancel = control.cancel,
+                        .system = system_prompt,
+                        .tools = tools,
+                        .context_options = self.context_options,
+                    }) catch |err| switch (err) {
+                        error.Cancelled => {
+                            terminal = .cancelled;
+                            _ = self.step(.cancel_requested);
+                            continue;
+                        },
+                        else => {
+                            terminal = .{ .failed = @errorName(err) };
+                            _ = self.step(.turn_stopped);
+                            continue;
+                        },
+                    };
+                    response_holder = response;
 
-            if (response.tool_calls.len == 0) {
-                self.append(turn_id, .{ .turn_end = .completed }) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
-                return .completed;
-            }
+                    if (response.reasoning) |reasoning| {
+                        self.append(turn_id, .{ .reasoning = reasoning }) catch |err| {
+                            terminal = .{ .failed = @errorName(err) };
+                            _ = self.step(.turn_stopped);
+                            continue;
+                        };
+                    }
+                    if (response.text.len != 0) {
+                        self.append(turn_id, .{ .assistant = response.text }) catch |err| {
+                            terminal = .{ .failed = @errorName(err) };
+                            _ = self.step(.turn_stopped);
+                            continue;
+                        };
+                    }
+                    for (response.tool_calls) |call| {
+                        self.append(turn_id, .{ .tool_call = call }) catch |err| {
+                            terminal = .{ .failed = @errorName(err) };
+                            _ = self.step(.turn_stopped);
+                            break;
+                        };
+                    }
+                    if (terminal != null) continue;
 
-            for (response.tool_calls) |call| {
-                if (control.cancelled()) return self.failTurn(turn_id, .cancelled);
-                self.dispatch(tools, turn_id, call, observer, env) catch |err| return self.failTurn(turn_id, .{ .failed = @errorName(err) });
+                    if (response.tool_calls.len == 0) {
+                        if (response_holder) |held| held.deinit(allocator);
+                        response_holder = null;
+                        terminal = .completed;
+                        _ = self.step(.{ .model_response = .{ .has_tool_calls = false } });
+                        continue;
+                    }
+                    _ = self.step(.{ .model_response = .{ .has_tool_calls = true } });
+                },
+                .tooling => {
+                    const calls = if (response_holder) |response| response.tool_calls else &.{};
+                    for (calls) |call| {
+                        if (control.cancelled() or self.turnCancelled()) {
+                            terminal = .cancelled;
+                            _ = self.step(.cancel_requested);
+                            break;
+                        }
+                        self.dispatch(tools, turn_id, call, observer, env) catch |err| {
+                            terminal = .{ .failed = @errorName(err) };
+                            _ = self.step(.turn_stopped);
+                            break;
+                        };
+                    }
+                    if (terminal != null) continue;
+                    if (response_holder) |response| response.deinit(allocator);
+                    response_holder = null;
+                    _ = self.step(.tool_result);
+                },
+                .cancelling => {
+                    _ = self.step(.turn_stopped);
+                },
+                .persisting => {
+                    if (has_input) {
+                        self.append(turn_id, .{ .turn_end = terminal orelse .{ .failed = "missing terminal reason" } }) catch {};
+                    }
+                    return terminal orelse .{ .failed = "missing terminal reason" };
+                },
+                .idle, .archived => return terminal orelse .{ .failed = "invalid agent state" },
             }
         }
-
-        return self.failTurn(turn_id, .max_iters);
-    }
-
-    /// 失败也要补 turn_end，避免历史停在 input/tool_result 上导致下一轮消息非法。
-    fn failTurn(self: *Agent, turn_id: u64, reason: StopReason) StopReason {
-        self.append(turn_id, .{ .turn_end = reason }) catch {};
-        return reason;
     }
 
     fn dispatch(self: *Agent, tools: []const Tool, turn_id: u64, call: Tool.Call, observer: Observer, env: Tool.Env) std.mem.Allocator.Error!void {
@@ -505,4 +772,74 @@ test "run：超阈值先写压缩检查点，再发本轮请求" {
         if (record.part == .input) input_index = i;
     }
     try std.testing.expect(summary_index.? < input_index);
+}
+
+test "Agent 状态机：状态平铺在 Agent，Turn 只保留载体" {
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
+    defer agent.deinit();
+
+    try std.testing.expectEqual(AgentState.idle, agent.state);
+
+    const turn_id = try agent.beginTurn();
+    try std.testing.expectError(error.Busy, agent.beginTurn());
+    try std.testing.expectEqual(AgentState.preparing, agent.state);
+    try std.testing.expectEqual(turn_id, agent.active_turn.?.id);
+    try std.testing.expect(agent.applyEvent(.model_delta) == null);
+
+    try std.testing.expectEqual(AgentState.modeling, agent.applyEvent(.prepared).?);
+    try std.testing.expectEqual(AgentState.tooling, agent.applyEvent(.{ .model_response = .{ .has_tool_calls = true } }).?);
+    try std.testing.expectEqual(AgentState.modeling, agent.applyEvent(.tool_result).?);
+    try std.testing.expectEqual(AgentState.persisting, agent.applyEvent(.{ .model_response = .{ .has_tool_calls = false } }).?);
+
+    agent.finishTurn(.completed);
+    try std.testing.expectEqual(AgentState.idle, agent.state);
+    try std.testing.expect(agent.active_turn == null);
+    try std.testing.expect(agent.last_outcome != null and std.meta.activeTag(agent.last_outcome.?) == .completed);
+}
+
+test "Agent 状态机：取消与归档路径" {
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
+    defer agent.deinit();
+
+    _ = try agent.beginTurn();
+    try std.testing.expect(agent.cancel());
+    try std.testing.expectEqual(AgentState.cancelling, agent.applyEvent(.cancel_requested).?);
+    try std.testing.expectEqual(AgentState.persisting, agent.applyEvent(.turn_stopped).?);
+    agent.finishTurn(.cancelled);
+    try std.testing.expectEqual(AgentState.idle, agent.state);
+
+    try std.testing.expectEqual(AgentState.archived, agent.applyEvent(.archive_requested).?);
+    try std.testing.expect(agent.applyEvent(.prompt_received) == null);
+    try std.testing.expectEqual(AgentState.idle, agent.applyEvent(.unarchive_requested).?);
+}
+
+test "Agent 状态机：所有状态/事件组合都有明确结果" {
+    const states = [_]AgentState{
+        .idle, .preparing, .modeling, .tooling, .cancelling, .persisting, .archived,
+    };
+    const events = [_]AgentEvent{
+        .prompt_received, .prepared, .model_delta, .{ .model_response = .{ .has_tool_calls = true } }, .tool_result, .cancel_requested, .turn_stopped, .persist_done, .persist_failed, .archive_requested, .unarchive_requested,
+    };
+    for (states) |state| {
+        for (events) |event| {
+            const next = transition(state, event);
+            if (next) |value| {
+                try std.testing.expect(@backingInt(value) <= @backingInt(AgentState.archived));
+            }
+        }
+    }
+}
+
+test "run：压缩前取消不产生空 turn" {
+    var cancel_flag: std.atomic.Value(bool) = .{ .raw = true };
+    var fake = FakeModel{ .responses = &.{} };
+    const model = Model{ .context = &fake, .request_fn = FakeModel.request };
+    var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
+    defer agent.deinit();
+
+    const reason = agent.run(&model, &.{}, "cancelled before input", 3, .{}, .{ .cancel = &cancel_flag }, testEnv());
+    try std.testing.expect(std.meta.activeTag(reason) == .cancelled);
+    try std.testing.expectEqual(@as(usize, 0), agent.records.items.len);
+    try std.testing.expectEqual(AgentState.idle, agent.state);
+    try std.testing.expect(agent.active_turn == null);
 }

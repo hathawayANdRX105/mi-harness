@@ -4,6 +4,9 @@
 //! 两者不放进 runtime。`src/root.zig` 继续作为整个工程的测试/导出根。
 
 pub const Agent = @import("agent.zig").Agent;
+pub const AgentState = @import("agent.zig").AgentState;
+pub const AgentEvent = @import("agent.zig").AgentEvent;
+pub const Snapshot = @import("agent.zig").Snapshot;
 pub const Record = @import("agent.zig").Record;
 pub const Part = @import("agent.zig").Part;
 pub const Summary = @import("agent.zig").Summary;

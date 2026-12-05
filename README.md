@@ -30,6 +30,10 @@ tests/
 └── live.zig        # 真实端点集成测试，KYMIDO_LIVE=1 才运行
 ```
 
+## Agent 状态机
+
+核心设计见 [docs/agent-fsm.md](docs/agent-fsm.md)：Agent 是会话聚合根与单并发执行单元，状态平铺在 Agent 上；Turn 只保留 turn_id/cancel/started_at 等载体字段；Scheduler 只做全局并发准入门，不实现 FSM。
+
 ## 会话与归档
 
 - `session/list` 返回 `sessionId`、`cwd`、`title`、`archived`、`status`、`lastStop`、`lastActiveAt`、`workspaceId`；状态优先级为 `archived > running > last_stop > idle`。

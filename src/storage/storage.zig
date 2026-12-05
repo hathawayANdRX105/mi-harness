@@ -100,6 +100,13 @@ const schema_sql =
 /// v2 → v3：归档快照表。v2 的 archived_at 只是标记；v3 起归档会把
 /// entries 压缩进 session_archives，恢复时再写回。
 const migration_v2_to_v3 =
+    \\CREATE TABLE IF NOT EXISTS workspaces (
+    \\    id          INTEGER PRIMARY KEY,
+    \\    path        TEXT NOT NULL UNIQUE,
+    \\    title       TEXT NOT NULL,
+    \\    created_at  INTEGER NOT NULL,
+    \\    updated_at  INTEGER NOT NULL
+    \\);
     \\CREATE TABLE IF NOT EXISTS session_archives (
     \\    session_id     INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     \\    codec          TEXT NOT NULL,
@@ -197,7 +204,10 @@ pub const Storage = struct {
         } else if (version == 2) {
             try conn.exec(migration_v2_to_v3);
             try conn.setUserVersion(schema_version);
-        } else if (version != schema_version) {
+        } else if (version == schema_version) {
+            // v3 早期库可能只写了 user_version、漏建归档表；IF NOT EXISTS 幂等补建。
+            try conn.exec(migration_v2_to_v3);
+        } else {
             return error.DbSchemaMismatch;
         }
 

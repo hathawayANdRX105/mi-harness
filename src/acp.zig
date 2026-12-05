@@ -20,6 +20,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Record = @import("runtime/agent.zig").Record;
+const AgentState = @import("runtime/agent.zig").AgentState;
+const StopReason = @import("runtime/agent.zig").StopReason;
 const ToolEvent = @import("runtime/agent.zig").ToolEvent;
 const Model = @import("model.zig").Model;
 const Tool = @import("tool/root.zig").Tool;
@@ -179,7 +181,7 @@ const SessionObserver = struct {
 /// 一个正在运行的 turn。
 /// worker 线程跑循环，主线程通过 `cancel` 通知取消、通过 `done` 观察完成。
 /// session_id / text / request_id 是跨线程存活副本，由 deinit 释放。
-const RunningTurn = struct {
+const WorkerTurn = struct {
     server: *Server,
     scheduler: *Scheduler,
     agent_id: u64,
@@ -191,7 +193,7 @@ const RunningTurn = struct {
     text: []u8,
     out: Out,
 
-    fn deinit(self: *RunningTurn, allocator: std.mem.Allocator) void {
+    fn deinit(self: *WorkerTurn, allocator: std.mem.Allocator) void {
         self.request_id.deinit(allocator);
         allocator.free(self.session_id);
         allocator.free(self.text);
@@ -204,11 +206,11 @@ pub const Server = struct {
     scheduler: ?*Scheduler = null,
     /// `workspace/dirs` 默认根路径（由 `main` 传入 `$HOME`；未配置时回落到 `/home` 或 `/`）。
     home_dir: ?[]const u8 = null,
-    /// ACP 的 sessionId → Scheduler 的 agent id。key 由本结构持有。
-    sessions: std.StringHashMapUnmanaged(u64) = .empty,
+    /// ACP 的 sessionId → Agent 指针。key 由本结构持有；Agent 归 Scheduler 所有。
+    sessions: std.StringHashMapUnmanaged(*@import("runtime/agent.zig").Agent) = .empty,
     /// 正在运行的 turn：agent_id -> 运行态。
     /// 主线程读写 map；worker 线程只读自己的 cancel 标志。
-    running: std.AutoHashMapUnmanaged(u64, *RunningTurn) = .empty,
+    workers: std.AutoHashMapUnmanaged(u64, *WorkerTurn) = .empty,
     /// stdout 帧的互斥锁：主线程与 worker 共用同一个 writer。
     write_mutex: std.Io.Mutex = .init,
 
@@ -222,8 +224,8 @@ pub const Server = struct {
         var it = self.sessions.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.sessions.deinit(self.allocator);
-        std.debug.assert(self.running.count() == 0);
-        self.running.deinit(self.allocator);
+        std.debug.assert(self.workers.count() == 0);
+        self.workers.deinit(self.allocator);
     }
 
     /// 从 stdin 逐行读 JSON-RPC，向 stdout 写响应/通知。
@@ -273,7 +275,7 @@ pub const Server = struct {
         var finished: std.ArrayList(u64) = .empty;
         defer finished.deinit(self.allocator);
 
-        var it = self.running.iterator();
+        var it = self.workers.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.*.done.load(.acquire)) {
                 finished.append(self.allocator, entry.key_ptr.*) catch continue;
@@ -281,7 +283,7 @@ pub const Server = struct {
         }
 
         for (finished.items) |agent_id| {
-            if (self.running.fetchRemove(agent_id)) |removed| {
+            if (self.workers.fetchRemove(agent_id)) |removed| {
                 removed.value.thread.join();
                 removed.value.deinit(self.allocator);
                 self.allocator.destroy(removed.value);
@@ -293,8 +295,8 @@ pub const Server = struct {
     /// 注意不能在这里直接 join：join 会 munmap 线程栈，reap 再 join 同一个
     /// turn 就是读已释放的内存。这里只等 done 标志，统一由 reap join。
     fn joinAll(self: *Server) void {
-        while (self.running.count() > 0) {
-            var it = self.running.iterator();
+        while (self.workers.count() > 0) {
+            var it = self.workers.iterator();
             const turn = it.next().?.value_ptr.*;
             while (!turn.done.load(.acquire)) {
                 std.Thread.yield() catch {};
@@ -440,7 +442,12 @@ pub const Server = struct {
         };
 
         // 只有 put 失败才由这里释放；成功后 key 归 map 所有，由 deinit 统一释放。
-        self.sessions.put(self.allocator, session_id, agent_id) catch {
+        const agent = scheduler.getAgentMut(agent_id) orelse {
+            self.allocator.free(session_id);
+            try sendError(out, a, id, -32603, "agent disappeared");
+            return;
+        };
+        self.sessions.put(self.allocator, session_id, agent) catch {
             self.allocator.free(session_id);
             try sendError(out, a, id, -32603, "out of memory");
             return;
@@ -548,9 +555,12 @@ pub const Server = struct {
             return;
         };
         self.reap();
-        if (archived and self.running.contains(agent_id)) {
-            try sendError(out, a, id, -32603, "session/archive: a turn is running");
-            return;
+        if (archived) {
+            const snapshot = scheduler.agentSnapshot(agent_id);
+            if (snapshot != null and snapshot.?.state != .idle and snapshot.?.state != .archived) {
+                try sendError(out, a, id, -32603, "session/archive: a turn is running");
+                return;
+            }
         }
         scheduler.setArchived(agent_id, archived) catch |err| switch (err) {
             error.SessionNotFound => return sendError(out, a, id, -32602, "session/archive: unknown sessionId"),
@@ -573,9 +583,20 @@ pub const Server = struct {
             return;
         };
         self.reap();
-        if (self.running.contains(agent_id)) {
+        const snapshot = scheduler.agentSnapshot(agent_id);
+        if (snapshot != null and snapshot.?.state != .idle and snapshot.?.state != .archived) {
             try sendError(out, a, id, -32603, "session/delete: a turn is running");
             return;
+        }
+        // 先按 sessionId 字符串清映射，再让 Scheduler 销毁 Agent；
+        // 不能反过来对已释放的 *Agent 解引用。
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(a);
+        var it = self.sessions.keyIterator();
+        while (it.next()) |key| {
+            if (parseSessionId(key.*)) |mapped_id| {
+                if (mapped_id == agent_id) stale.append(a, key.*) catch return oomError(out, a, id);
+            }
         }
         scheduler.deleteSession(agent_id) catch |err| switch (err) {
             error.SessionNotFound => return sendError(out, a, id, -32602, "session/delete: unknown sessionId"),
@@ -583,13 +604,7 @@ pub const Server = struct {
             else => return fail(out, a, id, err),
         };
 
-        // 删除后把本进程的 sessionId -> agentId 映射也清掉；key 归 map 所有。
-        var stale: std.ArrayList([]const u8) = .empty;
-        defer stale.deinit(a);
-        var it = self.sessions.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == agent_id) stale.append(a, entry.key_ptr.*) catch return oomError(out, a, id);
-        }
+        // 删除成功后再清映射；stale 只保存 key 字符串，不再解引用 *Agent。
         for (stale.items) |key| {
             _ = self.sessions.remove(key);
             self.allocator.free(key);
@@ -679,7 +694,8 @@ pub const Server = struct {
             try sendError(out, a, id, -32602, "session/read: unknown sessionId");
             return;
         };
-        if (!self.running.contains(agent_id)) {
+        const snapshot = scheduler.agentSnapshot(agent_id);
+        if (snapshot == null or snapshot.?.state == .idle) {
             scheduler.acknowledgeSession(agent_id) catch |err| return fail(out, a, id, err);
         }
         try sendResult(out, a, id, .{ .object = .{} });
@@ -843,7 +859,7 @@ pub const Server = struct {
 
         // 已经在本进程里加载过：客户端本来就有这份历史，不用再回放。
         const agent_id = blk: {
-            if (self.sessions.get(session_id)) |existing| break :blk existing;
+            if (self.sessions.get(session_id)) |existing| break :blk existing.id;
 
             // 必须真的存在历史；否则「加载」会静默变成新建，还会为客户端指定的
             // 任意 id 创建历史记录。
@@ -855,11 +871,15 @@ pub const Server = struct {
                 else => return fail(out, a, id, err),
             };
 
+            const loaded_agent = scheduler.getAgentMut(parsed_id) orelse {
+                try sendError(out, a, id, -32603, "agent disappeared");
+                return;
+            };
             const key = self.allocator.dupe(u8, session_id) catch {
                 try sendError(out, a, id, -32603, "out of memory");
                 return;
             };
-            self.sessions.put(self.allocator, key, parsed_id) catch {
+            self.sessions.put(self.allocator, key, loaded_agent) catch {
                 self.allocator.free(key);
                 try sendError(out, a, id, -32603, "out of memory");
                 return;
@@ -867,9 +887,7 @@ pub const Server = struct {
 
             // ACP 要求 load 把历史回放给客户端；否则客户端显示空对话，
             // 而模型却带着全部上下文，两边永久不一致。
-            if (scheduler.getAgent(parsed_id)) |agent| {
-                try replayHistory(out, a, session_id, agent.records.items);
-            }
+            try replayHistory(out, a, session_id, loaded_agent.records.items);
             break :blk parsed_id;
         };
 
@@ -881,7 +899,7 @@ pub const Server = struct {
     }
 
     /// 从请求里提取并复制跨线程存活的数据：request_id / session_id / text。
-    /// 放在 turn 创建之前：失败时各退各的，不会留下半初始化的 RunningTurn。
+    /// 放在 turn 创建之前：失败时各退各的，不会留下半初始化的 WorkerTurn。
     fn prepareTurnData(allocator: std.mem.Allocator, id: Value, session_id: []const u8, text: []const u8) !TurnData {
         var data: TurnData = .{
             .request_id = try RequestId.from(allocator, id),
@@ -913,10 +931,11 @@ pub const Server = struct {
             try sendError(out, a, id, -32603, "scheduler not configured");
             return;
         };
-        const agent_id = self.sessions.get(session_id) orelse {
+        const agent = self.sessions.get(session_id) orelse {
             try sendError(out, a, id, -32602, "session/prompt: unknown sessionId");
             return;
         };
+        const agent_id = agent.id;
         // 归档会话不接受新 turn；恢复是显式动作。
         const archived = scheduler.isArchived(agent_id) catch |err| switch (err) {
             error.SessionNotFound => {
@@ -941,26 +960,30 @@ pub const Server = struct {
         // 先回收已完成的 turn，否则僵尸条目会把下一个 prompt 顶掉
         // （reap 只在 handleLine 返回后跑，而本检查在它之前）。
         self.reap();
-        if (self.running.count() != 0) {
-            try sendError(out, a, id, -32603, "session/prompt: a turn is already running");
-            return;
-        }
+        scheduler.tryStartAgentTurn(agent_id) catch |err| switch (err) {
+            error.Busy => return sendError(out, a, id, -32603, "session/prompt: a turn is already running"),
+            else => return fail(out, a, id, err),
+        };
 
         // 跨线程副本：arena 在本函数返回后即释放。
         // 所有权用标志位控制：spawn 成功前任何失败路径都由 defer 清理，
         // 成功后交给 reap/joinAll。不能叠用 errdefer——LIFO 顺序下
         // 两个 errdefer 会在错误路径上重复 deinit（曾导致 double free）。
-        var data = prepareTurnData(self.allocator, id, session_id, text) catch
+        var data = prepareTurnData(self.allocator, id, session_id, text) catch {
+            scheduler.abortAgentTurn(agent_id, .{ .failed = "out of memory" });
             return sendError(out, a, id, -32603, "out of memory");
+        };
         var data_owned = true;
         defer if (data_owned) data.deinit(self.allocator);
 
-        const turn = self.allocator.create(RunningTurn) catch
+        const turn = self.allocator.create(WorkerTurn) catch {
+            scheduler.abortAgentTurn(agent_id, .{ .failed = "out of memory" });
             return sendError(out, a, id, -32603, "out of memory");
+        };
         var turn_owned = true;
         defer if (turn_owned) {
             // put 失败时不在 map 里，remove 是 no-op；spawn 失败时把条目摘掉。
-            _ = self.running.remove(agent_id);
+            _ = self.workers.remove(agent_id);
             turn.deinit(self.allocator);
             self.allocator.destroy(turn);
         };
@@ -977,9 +1000,14 @@ pub const Server = struct {
         // 三个堆字段已被 turn 接管：之后的失败路径只由 turn_owned 的 defer 清理。
         data_owned = false;
 
-        self.running.put(self.allocator, agent_id, turn) catch |err| return fail(out, a, id, err);
-        turn.thread = std.Thread.spawn(.{}, turnWorker, .{turn}) catch
+        self.workers.put(self.allocator, agent_id, turn) catch |err| {
+            scheduler.abortAgentTurn(agent_id, .{ .failed = "worker registry full" });
+            return fail(out, a, id, err);
+        };
+        turn.thread = std.Thread.spawn(.{}, turnWorker, .{turn}) catch {
+            scheduler.abortAgentTurn(agent_id, .{ .failed = "thread spawn failed" });
             return sendError(out, a, id, -32603, "thread spawn failed");
+        };
         turn_owned = false;
     }
 
@@ -988,12 +1016,14 @@ pub const Server = struct {
             try sendError(out, a, id, -32602, "session/cancel: sessionId is required");
             return;
         };
-        const agent_id = self.sessions.get(session_id) orelse {
+        const agent = self.sessions.get(session_id) orelse {
             try sendError(out, a, id, -32602, "session/cancel: unknown sessionId");
             return;
         };
-        // 置位即可：worker 在下一个 SSE 分片 / 工具边界看见并收尾。
-        if (self.running.get(agent_id)) |turn| {
+        const agent_id = agent.id;
+        // 置位两处：Agent 的 ActiveTurn 是会话事实，worker 的 cancel 是线程控制副本。
+        if (self.scheduler.?.getAgentMut(agent_id)) |owner| _ = owner.cancel();
+        if (self.workers.get(agent_id)) |turn| {
             turn.cancel.store(true, .release);
         }
         if (id) |value| try sendResult(out, a, value, .{ .object = .{} });
@@ -1003,8 +1033,9 @@ pub const Server = struct {
 /// worker 线程：跑一个 turn，把停止原因作为响应发回客户端。
 /// turn 期间的所有 stdout 输出（observer 的帧 + 结果帧）都由它发出；
 /// 与主线程的帧输出通过 Server.write_mutex 串行化。
-fn turnWorker(turn: *RunningTurn) void {
+fn turnWorker(turn: *WorkerTurn) void {
     const self = turn.server;
+    defer turn.scheduler.endTurn();
     defer turn.done.store(true, .release);
 
     var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -1222,8 +1253,6 @@ fn dirHasSubdirs(io: std.Io, path: []const u8) bool {
 pub const SessionStatus = enum {
     idle,
     running,
-    /// 阻塞态占位：未来与 ask 工具（等待用户输入/权限审批）结合时触发，当前不实现具体触发逻辑。
-    blocked,
     completed,
     cancelled,
     failed,
@@ -1232,15 +1261,29 @@ pub const SessionStatus = enum {
 };
 
 /// 列表里的状态是快照：归档优先，其次在途 turn，再取最后停止原因。
-/// `.blocked` 未来在接入 ask 工具挂起状态时在此判定。
 fn sessionStatus(self: *Server, session: SessionSummary) []const u8 {
     if (session.archived) return @tagName(SessionStatus.archived);
-    if (self.running.contains(session.id)) return @tagName(SessionStatus.running);
+    if (self.scheduler) |scheduler| {
+        if (scheduler.agentSnapshot(session.id)) |snapshot| {
+            if (snapshot.archived or snapshot.state == .archived) return @tagName(SessionStatus.archived);
+            if (snapshot.state != .idle) return @tagName(SessionStatus.running);
+            if (snapshot.last_outcome) |outcome| return stopReasonStatus(outcome);
+        }
+    }
     if (session.last_stop) |stop| {
         if (std.meta.stringToEnum(SessionStatus, stop)) |parsed| return @tagName(parsed);
         return stop;
     }
     return @tagName(SessionStatus.idle);
+}
+
+fn stopReasonStatus(reason: StopReason) []const u8 {
+    return switch (reason) {
+        .completed => @tagName(SessionStatus.completed),
+        .cancelled => @tagName(SessionStatus.cancelled),
+        .max_iters => @tagName(SessionStatus.max_iters),
+        .failed => @tagName(SessionStatus.failed),
+    };
 }
 
 /// 只接受 text 内容块；resource_link 等暂不支持。空提示词报错。
@@ -1932,7 +1975,7 @@ test "session/cancel：在途 turn 以 cancelled 收尾" {
     const out = prompt_out.written();
     // turn 以 cancelled 收尾；历史里也有一条 turn_end(cancelled)
     try std.testing.expect(std.mem.indexOf(u8, out, "\"stopReason\":\"cancelled\"") != null);
-    try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+    try std.testing.expectEqual(@as(usize, 0), f.server.workers.count());
 
     const persisted = try f.storage.loadHistory(1, a);
     try std.testing.expect(persisted.len >= 2);
@@ -1964,7 +2007,7 @@ test "turn 已完成但 reap 未跑时，下一个 prompt 不被僵尸条目挡�
     try f.server.handleLine(prompt, o1);
 
     // 等 worker 跑完（不调 joinAll，条目留在 map 里当僵尸）。
-    if (f.server.running.get(1)) |turn| {
+    if (f.server.workers.get(1)) |turn| {
         while (!turn.done.load(.acquire)) std.Thread.yield() catch {};
     } else return error.SkipZigTest;
 
@@ -1977,7 +2020,7 @@ test "turn 已完成但 reap 未跑时，下一个 prompt 不被僵尸条目挡�
     try std.testing.expect(std.mem.indexOf(u8, out2.written(), "already running") == null);
 
     f.server.joinAll();
-    try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+    try std.testing.expectEqual(@as(usize, 0), f.server.workers.count());
 }
 
 test "session/list reaps a finished turn before reporting status" {
@@ -1997,15 +2040,15 @@ test "session/list reaps a finished turn before reporting status" {
     const out = Out{ .writer = &prompt_out.writer, .mutex = &f.server.write_mutex, .io = f.server.io };
     try f.server.handleLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}", out);
 
-    const turn = f.server.running.get(1) orelse return error.TestUnexpectedResult;
+    const turn = f.server.workers.get(1) orelse return error.TestUnexpectedResult;
     while (!turn.done.load(.acquire)) std.Thread.yield() catch {};
-    try std.testing.expectEqual(@as(usize, 1), f.server.running.count());
+    try std.testing.expectEqual(@as(usize, 1), f.server.workers.count());
 
     const list_out = try f.call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}");
     defer std.testing.allocator.free(list_out);
     const sessions = (try expectJson(list_out, a)).object.get("result").?.object.get("sessions").?.array.items;
     try std.testing.expectEqualStrings("completed", sessions[0].object.get("status").?.string);
-    try std.testing.expectEqual(@as(usize, 0), f.server.running.count());
+    try std.testing.expectEqual(@as(usize, 0), f.server.workers.count());
 }
 
 test "workspace/dirs 仅返回子目录并限制在 home_dir 内" {

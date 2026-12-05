@@ -6,6 +6,8 @@ const std = @import("std");
 const Model = @import("../model.zig").Model;
 const Tool = @import("../tool/root.zig").Tool;
 const Agent = @import("agent.zig").Agent;
+const AgentSnapshot = @import("agent.zig").Snapshot;
+const AgentState = @import("agent.zig").AgentState;
 const Record = @import("agent.zig").Record;
 const Observer = @import("agent.zig").Observer;
 const Control = @import("agent.zig").Control;
@@ -27,17 +29,19 @@ pub const Scheduler = struct {
     context_options: Context.Options = .initial,
     /// 已注册的 Agent，key 是 agent id。ACP 的 sessionId 就映射到这里的 id。
     agents: std.AutoHashMapUnmanaged(u64, *Agent) = .empty,
+    /// 全局并发上限；默认保持单 turn。Scheduler 只做准入，不维护会话状态。
+    max_concurrent_turns: u32 = 1,
+    /// 当前已准入的 turn 数。
+    active_turns: u32 = 0,
     /// 下一个候选 id；新建 Agent 时从这里开始找空位。
     next_agent_id: u64 = 1,
-    /// 每个会话的工作目录（工具的执行环境）。ACP 由 session/new、session/load
-    /// 传入；CLI 用进程 cwd（默认 "."）。不落盘：ACP 的 load 请求本来就带 cwd。
-    cwds: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
 
     pub const Error = std.mem.Allocator.Error || Storage.Error || error{
         AgentExists,
         AgentNotFound,
         SessionNotFound,
         IdSpaceExhausted,
+        Busy,
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
@@ -51,27 +55,22 @@ pub const Scheduler = struct {
             self.allocator.destroy(agent.*);
         }
         self.agents.deinit(self.allocator);
-
-        var cwd_it = self.cwds.valueIterator();
-        while (cwd_it.next()) |cwd| self.allocator.free(cwd.*);
-        self.cwds.deinit(self.allocator);
     }
 
     /// 设置会话的工作目录（工具的执行环境）并落盘。重复设置时替换旧值。
     /// 落盘给 session/list 用：ACP 的 SessionInfo 必须带 cwd，重启后也要给得出。
     /// 先写盘再改内存：写盘失败就整体失败，调用方看到的两者始终一致。
     pub fn setCwd(self: *Scheduler, agent_id: u64, cwd: []const u8) Error!void {
+        // 未加载的会话也要能写 cwd：session/list 只看持久化，
+        // 等 session/load 真正注册 Agent 时再同步到运行时缓存。
         try self.storage.saveCwd(agent_id, cwd);
-        const owned = try self.allocator.dupe(u8, cwd);
-        errdefer self.allocator.free(owned);
-        if (self.cwds.fetchPut(self.allocator, agent_id, owned) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        }) |old| self.allocator.free(old.value);
+        if (self.agents.get(agent_id)) |agent| try agent.setCwd(cwd);
     }
 
     /// 未设置的会话回落到进程 cwd。
     pub fn cwdOf(self: *Scheduler, agent_id: u64) []const u8 {
-        return self.cwds.get(agent_id) orelse ".";
+        const agent = self.agents.get(agent_id) orelse return ".";
+        return agent.cwd orelse ".";
     }
 
     pub fn register(self: *Scheduler, agent: Agent) Error!void {
@@ -97,6 +96,43 @@ pub const Scheduler = struct {
         return self.agents.get(agent_id);
     }
 
+    pub fn getAgentMut(self: *Scheduler, agent_id: u64) ?*Agent {
+        return self.agents.get(agent_id);
+    }
+
+    pub fn agentSnapshot(self: *Scheduler, agent_id: u64) ?AgentSnapshot {
+        const agent = self.agents.get(agent_id) orelse return null;
+        return agent.snapshot();
+    }
+
+    /// 全局 turn 准入；成功后调用方必须在 worker 结束时 endTurn。
+    pub fn tryBeginTurn(self: *Scheduler) Error!void {
+        if (self.active_turns >= self.max_concurrent_turns) return error.Busy;
+        self.active_turns += 1;
+    }
+
+    pub fn endTurn(self: *Scheduler) void {
+        if (self.active_turns > 0) self.active_turns -= 1;
+    }
+
+    /// 主线程准入：先占用 Agent 的 idle->preparing，再占用全局槽。
+    /// 这样 N>1 时同一个 Agent 不会被两个 prompt 同时看到 idle。
+    pub fn tryStartAgentTurn(self: *Scheduler, agent_id: u64) Error!void {
+        const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
+        if (agent.state != .idle) return error.Busy;
+        try self.tryBeginTurn();
+        _ = agent.beginTurn() catch {
+            self.endTurn();
+            return error.Busy;
+        };
+    }
+
+    /// worker 启动失败等准入后的失败路径：回滚 Agent 占用并释放全局槽。
+    pub fn abortAgentTurn(self: *Scheduler, agent_id: u64, reason: StopReason) void {
+        if (self.agents.get(agent_id)) |agent| agent.abortTurn(reason);
+        self.endTurn();
+    }
+
     /// 从磁盘历史恢复 Agent 并注册；已注册则直接返回（幂等）。
     /// CLI 启动用这个：没有历史就是新会话。
     pub fn restore(self: *Scheduler, agent_id: u64) Error!void {
@@ -111,6 +147,8 @@ pub const Scheduler = struct {
         // seq。只用路径 max+1 会撞主键，因此以 nextIds 为准。
         agent.next_id = @max(agent.next_id, ids.seq);
         agent.next_turn_id = @max(agent.next_turn_id, ids.turn);
+        agent.meta.archived = self.storage.sessionArchived(agent_id) catch false;
+        if (agent.meta.archived) agent.state = .archived;
         try self.register(agent);
     }
 
@@ -134,17 +172,24 @@ pub const Scheduler = struct {
     }
 
     pub fn renameSession(self: *Scheduler, agent_id: u64, title: []const u8) Error!void {
-        return self.storage.renameSession(agent_id, title);
+        try self.storage.renameSession(agent_id, title);
+        if (self.agents.get(agent_id)) |agent| try agent.setTitle(title);
     }
 
     pub fn acknowledgeSession(self: *Scheduler, agent_id: u64) Error!void {
-        return self.storage.acknowledgeSession(agent_id);
+        try self.storage.acknowledgeSession(agent_id);
+        if (self.agents.get(agent_id)) |agent| agent.acknowledge();
     }
 
     /// 归档/恢复只影响持久化标记；调用方（ACP）负责在归档已加载会话时
     /// 拒绝正在运行的 turn。
     pub fn setArchived(self: *Scheduler, agent_id: u64, archived: bool) Error!void {
-        return self.storage.setArchived(agent_id, archived);
+        if (self.agents.get(agent_id)) |agent| {
+            if (archived and agent.state != .idle and agent.state != .archived) return error.Busy;
+            if (!archived and agent.state != .archived and agent.state != .idle) return error.Busy;
+        }
+        try self.storage.setArchived(agent_id, archived);
+        if (self.agents.get(agent_id)) |agent| agent.setArchived(archived);
     }
 
     pub fn isArchived(self: *Scheduler, agent_id: u64) Error!bool {
@@ -160,7 +205,6 @@ pub const Scheduler = struct {
             entry.value.deinit();
             self.allocator.destroy(entry.value);
         }
-        if (self.cwds.fetchRemove(agent_id)) |entry| self.allocator.free(entry.value);
     }
 
     pub fn listWorkspaces(self: *Scheduler, allocator: std.mem.Allocator) Error![]WorkspaceInfo {
@@ -197,6 +241,8 @@ pub const Scheduler = struct {
     /// 返回新增的记录，避免调用方自己记 start 下标再去翻 Agent 内部。
     pub fn runTurn(self: *Scheduler, agent_id: u64, input: []const u8, observer: Observer, control: Control) Error!Turn {
         const agent = self.agents.get(agent_id) orelse return error.AgentNotFound;
+        if (agent.state != .idle and !(agent.state == .preparing and agent.active_turn != null))
+            return error.Busy;
         // 压缩策略统一由调度层注入，Agent 不感知配置来源。
         agent.context_options = self.context_options;
         const history_start = agent.records.items.len;
@@ -204,14 +250,19 @@ pub const Scheduler = struct {
         const next_turn_before = agent.next_turn_id;
         const reason = agent.run(self.model, self.tools, input, self.max_iters, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
 
-        self.storage.appendTurn(agent_id, agent.records.items[history_start..]) catch |err| {
-            agent.rollbackTo(history_start);
-            // rollbackTo 只能按内存路径重算；恢复前必须把 restore 对齐的
-            // session 全局 floor 放回去，否则 rewind 后一次失败会永久 HistoryConflict。
-            agent.next_id = next_id_before;
-            agent.next_turn_id = next_turn_before;
-            return err;
-        };
+        // 压缩前取消等早退路径不产生记录，不要把空切片写成 turn。
+        if (agent.records.items.len > history_start) {
+            self.storage.appendTurn(agent_id, agent.records.items[history_start..]) catch |err| {
+                agent.rollbackTo(history_start);
+                // rollbackTo 只能按内存路径重算；恢复前必须把 restore 对齐的
+                // session 全局 floor 放回去，否则 rewind 后一次失败会永久 HistoryConflict。
+                agent.next_id = next_id_before;
+                agent.next_turn_id = next_turn_before;
+                agent.failPersist(.{ .failed = @errorName(err) });
+                return err;
+            };
+        }
+        agent.finishTurn(reason);
         return .{ .reason = reason, .added = agent.records.items[history_start..] };
     }
 };
@@ -359,4 +410,40 @@ test "runTurn：append 失败后保留 session 全局 next_id" {
     try std.testing.expectEqual(@as(usize, 5), loaded.len);
     try std.testing.expectEqual(@as(u64, 6), loaded[3].id);
     try std.testing.expectEqualStrings("after failure", loaded[3].part.input);
+}
+
+test "tryBeginTurn：全局并发上限为 1，释放后可再次准入" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = try testStorage(&tmp);
+    defer storage.deinit();
+
+    const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    defer scheduler.deinit();
+
+    try scheduler.tryBeginTurn();
+    try std.testing.expectError(error.Busy, scheduler.tryBeginTurn());
+    scheduler.endTurn();
+    try scheduler.tryBeginTurn();
+    scheduler.endTurn();
+}
+
+test "tryStartAgentTurn：同一 Agent 二次准入 Busy，abort 后恢复" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = try testStorage(&tmp);
+    defer storage.deinit();
+
+    const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    defer scheduler.deinit();
+    const agent_id = try scheduler.create();
+
+    try scheduler.tryStartAgentTurn(agent_id);
+    try std.testing.expectError(error.Busy, scheduler.tryStartAgentTurn(agent_id));
+    scheduler.abortAgentTurn(agent_id, .cancelled);
+    try std.testing.expectEqual(AgentState.idle, scheduler.getAgent(agent_id).?.state);
+    try scheduler.tryStartAgentTurn(agent_id);
+    scheduler.endTurn();
 }

@@ -13,6 +13,8 @@
 pub const Model = @import("model.zig").Model;
 pub const OpenAiModel = @import("model.zig").OpenAiModel;
 pub const Agent = @import("runtime/agent.zig").Agent;
+pub const AgentState = @import("runtime/agent.zig").AgentState;
+pub const AgentEvent = @import("runtime/agent.zig").AgentEvent;
 pub const Record = @import("runtime/agent.zig").Record;
 pub const Part = @import("runtime/agent.zig").Part;
 pub const runtime = @import("runtime/root.zig");
