@@ -24,6 +24,7 @@ const file = @import("config/file.zig");
 const env = @import("config/env.zig");
 const AcpServer = @import("acp.zig").Server;
 const acp_flag = @import("acp.zig").flag;
+const acp_uds_flag = @import("acp.zig").uds_flag;
 const tool_registry = @import("tool/root.zig").registry;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 const Storage = @import("storage/storage.zig").Storage;
@@ -102,6 +103,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // ── 6. 选模式 ──────────────────────────────────────────────────
     // ACP 模式把 stdin/stdout 全让给协议帧，普通输出一律不能有。
     const user_home = try env.read(allocator, init.environ, env.user_home);
+    if (argValue(init.args, acp_uds_flag)) |path| return runAcpUds(gpa_allocator, io, &scheduler, path, user_home);
     if (hasFlag(init.args, acp_flag)) return runAcp(gpa_allocator, io, &scheduler, user_home);
 
     const prompt = (try env.read(allocator, init.environ, env.prompt)) orelse default_prompt;
@@ -114,6 +116,20 @@ fn runAcp(allocator: std.mem.Allocator, io: std.Io, scheduler: *Scheduler, home_
     server.home_dir = home_dir;
     defer server.deinit();
     try server.run();
+}
+
+/// ACP over UDS：监听本机 socket，断开后继续接受下一条连接。
+fn runAcpUds(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    scheduler: *Scheduler,
+    path: []const u8,
+    home_dir: ?[]const u8,
+) !void {
+    var server = AcpServer.init(allocator, io, scheduler);
+    server.home_dir = home_dir;
+    defer server.deinit();
+    try server.runUds(path);
 }
 
 /// CLI 的 sink：模型增量实时打到 stderr。
@@ -181,6 +197,16 @@ fn hasFlag(args: std.process.Args, flag: []const u8) bool {
         if (std.mem.eql(u8, arg, flag)) return true;
     }
     return false;
+}
+
+/// 读取 `--flag value` 形式的下一个参数；缺失时返回 null。
+fn argValue(args: std.process.Args, flag: []const u8) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next();
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, flag)) return it.next();
+    }
+    return null;
 }
 
 fn printReason(reason: StopReason) void {

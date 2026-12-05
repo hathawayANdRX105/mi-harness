@@ -34,8 +34,9 @@ const WorkspaceInfo = @import("storage/storage.zig").WorkspaceInfo;
 const Json = std.json;
 const Value = Json.Value;
 
-/// 打开 ACP 模式的命令行开关。main 只认这一个字符串，避免两处各写一遍。
+/// 打开 ACP 模式的命令行开关。main 只认这两个字符串。
 pub const flag = "--acp";
+pub const uds_flag = "--acp-uds";
 
 /// ACP 方法名 → 枚举。Zig 不能对字符串直接 switch，先转成枚举再 switch。
 /// 带 `/` 的名字要写成 `@"..."`。
@@ -240,19 +241,64 @@ pub const Server = struct {
         var write_buf: [64 * 1024]u8 = undefined;
         var writer = std.Io.File.stdout().writer(self.io, &write_buf);
 
+        try self.pump(&reader.interface, &writer.interface);
+    }
+
+    /// 在 Unix Domain Socket 上监听 ACP。socket 只允许本机同用户访问：
+    /// 启动前删除陈旧文件，绑定后收紧到 0600，退出时删除。
+    ///
+    /// 同一时刻只服务一条连接；客户端断开后继续 accept。`Server` 的
+    /// session/scheduler 状态跨连接保留，因此客户端可以重连。
+    pub fn runUds(self: *Server, path: []const u8) !void {
+        const dir = std.Io.Dir.cwd();
+        dir.deleteFile(self.io, path) catch {};
+
+        const address = try std.Io.net.UnixAddress.init(path);
+        var listener = try address.listen(self.io, .{});
+        defer listener.deinit(self.io);
+        defer dir.deleteFile(self.io, path) catch {};
+        dir.setFilePermissions(
+            self.io,
+            path,
+            std.Io.File.Permissions.fromMode(0o600),
+            .{},
+        ) catch {};
+
+        while (true) {
+            const conn = try listener.accept(self.io);
+            defer conn.close(self.io);
+
+            var read_buf: [64 * 1024]u8 = undefined;
+            var reader = conn.reader(self.io, &read_buf);
+            var write_buf: [64 * 1024]u8 = undefined;
+            var writer = conn.writer(self.io, &write_buf);
+
+            self.pump(&reader.interface, &writer.interface) catch |err| {
+                std.debug.print("acp uds: {s}\n", .{@errorName(err)});
+            };
+        }
+    }
+
+    /// 两种传输共享的逐行协议循环。writer 的缓冲由调用方持有，
+    /// 因此 pump 返回前必须等完所有在途 turn。
+    fn pump(self: *Server, reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
         var line: std.Io.Writer.Allocating = .init(self.allocator);
         defer line.deinit();
 
         while (true) {
             // 复用同一块缓冲，避免每帧都分配。
             line.writer.end = 0;
-            const framed = reader.interface.streamDelimiter(&line.writer, '\n') catch |err| switch (err) {
+            const framed = reader.streamDelimiter(&line.writer, '\n') catch |err| switch (err) {
                 error.EndOfStream => null,
                 else => return err,
             };
 
             if (line.written().len != 0) {
-                const out = Out{ .writer = &writer.interface, .mutex = &self.write_mutex, .io = self.io };
+                const out = Out{
+                    .writer = writer,
+                    .mutex = &self.write_mutex,
+                    .io = self.io,
+                };
                 self.handleLine(line.written(), out) catch |err| {
                     std.debug.print("acp: {s}\n", .{@errorName(err)});
                 };
@@ -262,11 +308,11 @@ pub const Server = struct {
 
             // EOF：最后一行没有换行符时也会走到这里，处理完就退出。
             if (framed == null) break;
-            reader.interface.toss(1); // 丢掉分隔符 '\n'
+            reader.toss(1); // 丢掉分隔符 '\n'
         }
         // 客户端断开：等所有在途 turn 收尾，再让 writer 失效。
         self.joinAll();
-        try writer.interface.flush();
+        try writer.flush();
     }
 
     /// 回收已经跑完的 turn：join 线程并释放资源。
