@@ -61,8 +61,9 @@ pub const Model = struct {
             allocator.free(self.tool_calls);
         }
 
-        /// 深拷贝到 `allocator`，用于把借用内存转成调用方所有权（测试替身也用它）。
-        pub fn clone(self: Response, allocator: std.mem.Allocator) !Response {
+        /// 借用内存可能在下一次请求即失效。用它把响应复制成 `allocator` 拥有的
+        /// 副本，测试替身也按同一契约交回堆上结果。
+        pub fn deepDupe(self: Response, allocator: std.mem.Allocator) !Response {
             const text = try allocator.dupe(u8, self.text);
             errdefer allocator.free(text);
 
@@ -101,8 +102,8 @@ pub const Model = struct {
 
 pub const OpenAiConfig = struct { base_url: []const u8, api_key: []const u8, model: []const u8 };
 
-/// 持有 HTTP 客户端与一个请求级 arena。响应内存在下一次 request 前有效；
-/// 调用方必须在下次请求前把需要保留的内容 copy 出去（Agent 会 clone 进 history）。
+/// 持有 HTTP 客户端与一个请求级 arena。响应内存在下一次 request 前有效。
+/// 调用方必须在下次请求前把需要保留的内容复制出去。Agent 会 deepDupe 进历史。
 pub const OpenAiModel = struct {
     allocator: std.mem.Allocator,
     client: std.http.Client,
@@ -213,9 +214,9 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
         };
     };
 
-    // 解析用请求 arena；返回给调用方的内存必须由 caller_allocator 拥有，
-    // 这样工具重入模型（subagent）时不会因 arena reset 变成悬垂指针。
-    return parsed.clone(caller_allocator) catch return error.OutOfMemory;
+    // 解析用请求 arena。返回给调用方的内存必须由 caller_allocator 拥有，
+    // 否则工具重入模型即 subagent 时，arena reset 会让这些指针悬垂。
+    return parsed.deepDupe(caller_allocator) catch return error.OutOfMemory;
 }
 
 fn sendBody(req: *std.http.Client.Request, payload: []const u8) !void {
