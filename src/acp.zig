@@ -1372,7 +1372,7 @@ const FakeModel = struct {
             self.index += 1;
             break :blk next;
         } else Model.Response{ .text = self.text };
-        return response.clone(allocator) catch return error.OutOfMemory;
+        return response.deepDupe(allocator) catch return error.OutOfMemory;
     }
 };
 
@@ -1976,7 +1976,7 @@ const HangingModel = struct {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
         }
         const response = Model.Response{ .text = "no cancel" };
-        return response.clone(allocator) catch return error.OutOfMemory;
+        return response.deepDupe(allocator) catch return error.OutOfMemory;
     }
 };
 
