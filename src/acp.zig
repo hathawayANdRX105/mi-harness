@@ -24,6 +24,7 @@ const AgentState = @import("runtime/agent.zig").AgentState;
 const StopReason = @import("runtime/agent.zig").StopReason;
 const ToolEvent = @import("runtime/agent.zig").ToolEvent;
 const Model = @import("model.zig").Model;
+const model_contract = @import("model.zig");
 const Tool = @import("tool/root.zig").Tool;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 const Storage = @import("storage/storage.zig").Storage;
@@ -179,6 +180,37 @@ const SessionObserver = struct {
     }
 };
 
+/// ACP 请求携带的模型覆盖；字符串由本结构持有，turn 结束时释放。
+const OwnedRequestConfig = struct {
+    base_url: ?[]u8 = null,
+    api_key: ?[]u8 = null,
+    model: ?[]u8 = null,
+    context_window: ?u32 = null,
+    thinking_max: u32 = 0,
+    supports_vision: bool = false,
+    thinking: model_contract.Thinking = .off,
+
+    fn deinit(self: *OwnedRequestConfig, allocator: std.mem.Allocator) void {
+        if (self.base_url) |v| allocator.free(v);
+        if (self.api_key) |v| allocator.free(v);
+        if (self.model) |v| allocator.free(v);
+        self.* = .{};
+    }
+
+    /// 借用自身字段构造一次请求配置；只在该结构存活期间有效。
+    fn request(self: OwnedRequestConfig) model_contract.RequestConfig {
+        return .{
+            .base_url = self.base_url,
+            .api_key = self.api_key,
+            .model = self.model,
+            .context_window = self.context_window,
+            .thinking_max = self.thinking_max,
+            .supports_vision = self.supports_vision,
+            .thinking = self.thinking,
+        };
+    }
+};
+
 /// 一个正在运行的 turn。
 /// worker 线程跑循环，主线程通过 `cancel` 通知取消、通过 `done` 观察完成。
 /// session_id / text / request_id 是跨线程存活副本，由 deinit 释放。
@@ -193,11 +225,14 @@ const WorkerTurn = struct {
     session_id: []u8,
     text: []u8,
     out: Out,
+    /// 本轮模型覆盖；字符串由本结构持有。
+    request_config: ?OwnedRequestConfig = null,
 
     fn deinit(self: *WorkerTurn, allocator: std.mem.Allocator) void {
         self.request_id.deinit(allocator);
         allocator.free(self.session_id);
         allocator.free(self.text);
+        if (self.request_config) |*cfg| cfg.deinit(allocator);
     }
 };
 
@@ -944,27 +979,94 @@ pub const Server = struct {
         try sendResult(out, a, id, .{ .object = .{} });
     }
 
-    /// 从请求里提取并复制跨线程存活的数据：request_id / session_id / text。
-    /// 放在 turn 创建之前：失败时各退各的，不会留下半初始化的 WorkerTurn。
-    fn prepareTurnData(allocator: std.mem.Allocator, id: Value, session_id: []const u8, text: []const u8) !TurnData {
+    /// 从请求里提取并复制跨线程存活的数据：request_id / session_id / text /
+    /// 可选的模型覆盖。放在 turn 创建之前：失败时各退各的，不会留下半初始化的 WorkerTurn。
+    fn prepareTurnData(allocator: std.mem.Allocator, id: Value, session_id: []const u8, text: []const u8, params: Value) !TurnData {
         var data: TurnData = .{
             .request_id = try RequestId.from(allocator, id),
             .session_id = try allocator.dupe(u8, session_id),
             .text = try allocator.dupe(u8, text),
         };
         errdefer data.deinit(allocator);
+        data.request_config = try parseRequestConfig(allocator, params);
         return data;
+    }
+
+    /// 解析 ACP 的 model 对象与 thinking 字段；字段缺失时回落到进程配置。
+    fn parseRequestConfig(allocator: std.mem.Allocator, params: Value) !?OwnedRequestConfig {
+        if (params != .object) return null;
+        var cfg: OwnedRequestConfig = .{};
+        errdefer cfg.deinit(allocator);
+        var active = false;
+
+        if (params.object.get("model")) |model_value| {
+            if (stringField(model_value, "baseUrl")) |text| {
+                cfg.base_url = try allocator.dupe(u8, text);
+                active = true;
+            }
+            if (stringField(model_value, "apiKey")) |text| {
+                cfg.api_key = try allocator.dupe(u8, text);
+                active = true;
+            }
+            if (stringField(model_value, "name")) |text| {
+                cfg.model = try allocator.dupe(u8, text);
+                active = true;
+            }
+            if (intField(model_value, "contextWindow")) |number| {
+                if (number > 0) {
+                    if (std.math.cast(u32, number)) |window| cfg.context_window = window;
+                    active = true;
+                }
+            }
+            if (intField(model_value, "thinkingMax")) |number| {
+                if (number > 0) {
+                    cfg.thinking_max = std.math.cast(u32, number) orelse 0;
+                    active = true;
+                }
+            }
+            if (boolField(model_value, "supportsVision")) |supports| {
+                cfg.supports_vision = supports;
+                active = true;
+            }
+        }
+        if (params.object.get("thinking")) |thinking_value| {
+            if (thinking_value == .string) {
+                cfg.thinking = model_contract.Thinking.parse(thinking_value.string) orelse .off;
+                active = true;
+            }
+        }
+        return if (active) cfg else null;
+    }
+
+    fn stringField(value: Value, key: []const u8) ?[]const u8 {
+        if (value != .object) return null;
+        const field = value.object.get(key) orelse return null;
+        return if (field == .string) field.string else null;
+    }
+
+    fn intField(value: Value, key: []const u8) ?i64 {
+        if (value != .object) return null;
+        const field = value.object.get(key) orelse return null;
+        return if (field == .integer) field.integer else null;
+    }
+
+    fn boolField(value: Value, key: []const u8) ?bool {
+        if (value != .object) return null;
+        const field = value.object.get(key) orelse return null;
+        return if (field == .bool) field.bool else null;
     }
 
     const TurnData = struct {
         request_id: RequestId,
         session_id: []u8,
         text: []u8,
+        request_config: ?OwnedRequestConfig = null,
 
         fn deinit(self: *TurnData, allocator: std.mem.Allocator) void {
             self.request_id.deinit(allocator);
             allocator.free(self.session_id);
             allocator.free(self.text);
+            if (self.request_config) |*cfg| cfg.deinit(allocator);
         }
     };
 
@@ -1015,7 +1117,7 @@ pub const Server = struct {
         // 所有权用标志位控制：spawn 成功前任何失败路径都由 defer 清理，
         // 成功后交给 reap/joinAll。不能叠用 errdefer——LIFO 顺序下
         // 两个 errdefer 会在错误路径上重复 deinit（曾导致 double free）。
-        var data = prepareTurnData(self.allocator, id, session_id, text) catch {
+        var data = prepareTurnData(self.allocator, id, session_id, text, params) catch {
             scheduler.abortAgentTurn(agent_id, .{ .failed = "out of memory" });
             return sendError(out, a, id, -32603, "out of memory");
         };
@@ -1042,6 +1144,7 @@ pub const Server = struct {
             .session_id = data.session_id,
             .text = data.text,
             .out = out,
+            .request_config = data.request_config,
         };
         // 三个堆字段已被 turn 接管：之后的失败路径只由 turn_owned 的 defer 清理。
         data_owned = false;
@@ -1076,6 +1179,36 @@ pub const Server = struct {
     }
 };
 
+test "session/prompt 解析模型覆盖参数" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params = try std.json.parseFromSliceLeaky(
+        Value,
+        a,
+        \\{"sessionId":"1","prompt":[{"type":"text","text":"hi"}],
+        \\ "model":{"baseUrl":"http://127.0.0.1:8080/v1","apiKey":"sk-x","name":"test-model",
+        \\          "contextWindow":64000,"thinkingMax":2048,"supportsVision":true},
+        \\ "thinking":"high"}
+    ,
+        .{},
+    );
+
+    var cfg = (try Server.parseRequestConfig(std.testing.allocator, params)).?;
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/v1", cfg.base_url.?);
+    try std.testing.expectEqualStrings("sk-x", cfg.api_key.?);
+    try std.testing.expectEqualStrings("test-model", cfg.model.?);
+    try std.testing.expectEqual(@as(?u32, 64000), cfg.context_window);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.thinking_max);
+    try std.testing.expect(cfg.supports_vision);
+    try std.testing.expectEqual(model_contract.Thinking.high, cfg.thinking);
+
+    // 没有模型字段时不产生覆盖，harness 继续用自己的配置。
+    const bare = try std.json.parseFromSliceLeaky(Value, a, "{\"sessionId\":\"1\"}", .{});
+    try std.testing.expect((try Server.parseRequestConfig(std.testing.allocator, bare)) == null);
+}
+
 /// worker 线程：跑一个 turn，把停止原因作为响应发回客户端。
 /// turn 期间的所有 stdout 输出（observer 的帧 + 结果帧）都由它发出；
 /// 与主线程的帧输出通过 Server.write_mutex 串行化。
@@ -1092,7 +1225,10 @@ fn turnWorker(turn: *WorkerTurn) void {
     const run_result = turn.scheduler.runTurn(turn.agent_id, turn.text, .{
         .model = .{ .context = &observer, .onDelta = SessionObserver.onDelta },
         .tool = .{ .context = &observer, .onEvent = SessionObserver.onToolEvent },
-    }, .{ .cancel = &turn.cancel });
+    }, .{
+        .cancel = &turn.cancel,
+        .model_config = if (turn.request_config) |cfg| cfg.request() else null,
+    });
 
     const request_value = turn.request_id.toValue(a) catch .null;
 

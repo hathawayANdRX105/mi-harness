@@ -5,6 +5,7 @@
 const std = @import("std");
 const Tool = @import("../tool/root.zig").Tool;
 const Model = @import("../model.zig").Model;
+const model_contract = @import("../model.zig");
 const Context = @import("../context/root.zig");
 
 /// 发给模型的系统提示词。
@@ -123,6 +124,8 @@ pub const Observer = struct {
 /// turn 级控制：取消标志由外层 ACP worker 持有，Agent 只在安全点检查。
 pub const Control = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// 本轮模型覆盖；null 表示使用进程默认配置。
+    model_config: ?model_contract.RequestConfig = null,
 
     fn cancelled(self: Control) bool {
         const flag = self.cancel orelse return false;
@@ -495,6 +498,7 @@ pub const Agent = struct {
             .system = system_prompt,
             .tools = tools,
             .context_options = self.context_options,
+            .request_config = control.model_config,
         }) catch |err| switch (err) {
             error.Cancelled => {
                 ctx.terminal = .cancelled;

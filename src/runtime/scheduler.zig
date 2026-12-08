@@ -245,6 +245,10 @@ pub const Scheduler = struct {
             return error.Busy;
         // 压缩策略统一由调度层注入，Agent 不感知配置来源。
         agent.context_options = self.context_options;
+        // 本轮选择的模型可覆盖上下文窗口；压缩阈值按窗口占比计算。
+        if (control.model_config) |cfg| {
+            if (cfg.context_window) |window| agent.context_options.window_tokens = window;
+        }
         const history_start = agent.records.items.len;
         const next_id_before = agent.next_id;
         const next_turn_before = agent.next_turn_id;

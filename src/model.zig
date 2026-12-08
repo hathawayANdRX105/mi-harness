@@ -41,6 +41,8 @@ pub const Model = struct {
         cancel: ?*const std.atomic.Value(bool) = null,
         /// 压缩策略参数（窗口/阈值）；默认值即可，测试注入小窗口验证 S1/S2。
         context_options: Context.Options = .initial,
+        /// 可选：本轮覆盖进程默认的模型端点与思考程度。
+        request_config: ?RequestConfig = null,
     };
     pub const Response = struct {
         text: []const u8,
@@ -102,6 +104,50 @@ pub const Model = struct {
 
 pub const OpenAiConfig = struct { base_url: []const u8, api_key: []const u8, model: []const u8 };
 
+/// 思考程度：off 不发字段；其余映射为 OpenAI 兼容的 reasoning_effort。
+pub const Thinking = enum {
+    off,
+    low,
+    medium,
+    high,
+
+    pub fn parse(text: []const u8) ?Thinking {
+        if (std.mem.eql(u8, text, "off")) return .off;
+        if (std.mem.eql(u8, text, "low")) return .low;
+        if (std.mem.eql(u8, text, "medium")) return .medium;
+        if (std.mem.eql(u8, text, "high")) return .high;
+        return null;
+    }
+
+    pub fn wire(self: Thinking) ?[]const u8 {
+        return switch (self) {
+            .off => null,
+            .low => "low",
+            .medium => "medium",
+            .high => "high",
+        };
+    }
+};
+
+test "Thinking 解析与线上取值" {
+    try std.testing.expectEqual(Thinking.high, Thinking.parse("high").?);
+    try std.testing.expect(Thinking.parse("max") == null);
+    try std.testing.expect(Thinking.off.wire() == null);
+    try std.testing.expectEqualStrings("medium", Thinking.medium.wire().?);
+}
+
+/// 单次请求的模型覆盖：字段为 null 时回落到进程配置。
+/// 由控制面按渠道解析后通过 ACP 传入；这里不持久化任何密钥。
+pub const RequestConfig = struct {
+    base_url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    context_window: ?u32 = null,
+    thinking_max: u32 = 0,
+    supports_vision: bool = false,
+    thinking: Thinking = .off,
+};
+
 /// 持有 HTTP 客户端与一个请求级 arena。响应内存在下一次 request 前有效。
 /// 调用方必须在下次请求前把需要保留的内容复制出去。Agent 会 deepDupe 进历史。
 pub const OpenAiModel = struct {
@@ -140,17 +186,24 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
     try appendHistory(allocator, &messages, value.history, value.context_options);
 
     var body: Json.ObjectMap = .{};
-    try body.put(allocator, "model", .{ .string = self.config.model });
+    const cfg = value.request_config;
+    const model_name = if (cfg) |c| (c.model orelse self.config.model) else self.config.model;
+    try body.put(allocator, "model", .{ .string = model_name });
     try body.put(allocator, "messages", .{ .array = messages });
     try body.put(allocator, "stream", .{ .bool = true });
     if (try buildTools(allocator, value.tools)) |tools| try body.put(allocator, "tools", tools);
+    if (cfg) |c| {
+        if (c.thinking.wire()) |effort| try body.put(allocator, "reasoning_effort", .{ .string = effort });
+        if (c.thinking_max > 0) try body.put(allocator, "thinking_budget", .{ .integer = c.thinking_max });
+    }
 
     const payload = Json.Stringify.valueAlloc(allocator, Value{ .object = body }, .{}) catch return error.OutOfMemory;
 
-    const base_url = std.mem.trimEnd(u8, self.config.base_url, "/");
+    const base_url = std.mem.trimEnd(u8, if (cfg) |c| (c.base_url orelse self.config.base_url) else self.config.base_url, "/");
     const url = std.fmt.allocPrint(allocator, "{s}/chat/completions", .{base_url}) catch return error.OutOfMemory;
     const uri = std.Uri.parse(url) catch return error.Failed;
-    const auth = std.fmt.allocPrint(allocator, "Bearer {s}", .{self.config.api_key}) catch return error.OutOfMemory;
+    const api_key = if (cfg) |c| (c.api_key orelse self.config.api_key) else self.config.api_key;
+    const auth = std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key}) catch return error.OutOfMemory;
 
     // 用底层 request 而不是 fetch：fetch 会把整个 body 收进 writer，天然没法流式。
     var req = self.client.request(.POST, uri, .{ .extra_headers = &.{
