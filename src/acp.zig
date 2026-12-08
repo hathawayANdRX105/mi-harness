@@ -186,7 +186,7 @@ const OwnedRequestConfig = struct {
     api_key: ?[]u8 = null,
     model: ?[]u8 = null,
     context_window: ?u32 = null,
-    thinking_max: u32 = 0,
+    output_max: u32 = 0,
     supports_vision: bool = false,
     thinking: model_contract.Thinking = .off,
 
@@ -204,7 +204,7 @@ const OwnedRequestConfig = struct {
             .api_key = self.api_key,
             .model = self.model,
             .context_window = self.context_window,
-            .thinking_max = self.thinking_max,
+            .output_max = self.output_max,
             .supports_vision = self.supports_vision,
             .thinking = self.thinking,
         };
@@ -1018,9 +1018,9 @@ pub const Server = struct {
                     active = true;
                 }
             }
-            if (intField(model_value, "thinkingMax")) |number| {
+            if (intField(model_value, "outputMax")) |number| {
                 if (number > 0) {
-                    cfg.thinking_max = std.math.cast(u32, number) orelse 0;
+                    cfg.output_max = std.math.cast(u32, number) orelse 0;
                     active = true;
                 }
             }
@@ -1188,7 +1188,7 @@ test "session/prompt 解析模型覆盖参数" {
         a,
         \\{"sessionId":"1","prompt":[{"type":"text","text":"hi"}],
         \\ "model":{"baseUrl":"http://127.0.0.1:8080/v1","apiKey":"sk-x","name":"test-model",
-        \\          "contextWindow":64000,"thinkingMax":2048,"supportsVision":true},
+        \\          "contextWindow":64000,"outputMax":2048,"supportsVision":true},
         \\ "thinking":"high"}
     ,
         .{},
@@ -1200,7 +1200,7 @@ test "session/prompt 解析模型覆盖参数" {
     try std.testing.expectEqualStrings("sk-x", cfg.api_key.?);
     try std.testing.expectEqualStrings("test-model", cfg.model.?);
     try std.testing.expectEqual(@as(?u32, 64000), cfg.context_window);
-    try std.testing.expectEqual(@as(u32, 2048), cfg.thinking_max);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.output_max);
     try std.testing.expect(cfg.supports_vision);
     try std.testing.expectEqual(model_contract.Thinking.high, cfg.thinking);
 

@@ -137,7 +137,7 @@ pub const RequestConfig = struct {
     api_key: ?[]const u8 = null,
     model: ?[]const u8 = null,
     context_window: ?u32 = null,
-    thinking_max: u32 = 0,
+    output_max: u32 = 0,
     supports_vision: bool = false,
     thinking: Thinking = .off,
 };
@@ -188,7 +188,7 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
     if (try buildTools(allocator, value.tools)) |tools| try body.put(allocator, "tools", tools);
     if (cfg) |c| {
         if (c.thinking.wire()) |effort| try body.put(allocator, "reasoning_effort", .{ .string = effort });
-        if (c.thinking_max > 0) try body.put(allocator, "thinking_budget", .{ .integer = c.thinking_max });
+        if (c.output_max > 0) try body.put(allocator, "max_tokens", .{ .integer = c.output_max });
     }
 
     const payload = Json.Stringify.valueAlloc(allocator, Value{ .object = body }, .{}) catch return error.OutOfMemory;
