@@ -104,36 +104,30 @@ pub const Model = struct {
 
 pub const OpenAiConfig = struct { base_url: []const u8, api_key: []const u8, model: []const u8 };
 
-/// 思考程度：off 不发字段；其余映射为 OpenAI 兼容的 reasoning_effort。
+/// 思考程度：off 不发字段；其余原样作为 OpenAI 兼容的 reasoning_effort。
 pub const Thinking = enum {
     off,
     low,
     medium,
     high,
+    xhigh,
+    max,
+    ultra,
 
     pub fn parse(text: []const u8) ?Thinking {
-        if (std.mem.eql(u8, text, "off")) return .off;
-        if (std.mem.eql(u8, text, "low")) return .low;
-        if (std.mem.eql(u8, text, "medium")) return .medium;
-        if (std.mem.eql(u8, text, "high")) return .high;
-        return null;
+        return std.meta.stringToEnum(Thinking, text);
     }
 
     pub fn wire(self: Thinking) ?[]const u8 {
-        return switch (self) {
-            .off => null,
-            .low => "low",
-            .medium => "medium",
-            .high => "high",
-        };
+        return if (self == .off) null else @tagName(self);
     }
 };
 
 test "Thinking 解析与线上取值" {
-    try std.testing.expectEqual(Thinking.high, Thinking.parse("high").?);
-    try std.testing.expect(Thinking.parse("max") == null);
+    try std.testing.expectEqual(Thinking.ultra, Thinking.parse("ultra").?);
+    try std.testing.expect(Thinking.parse("extreme") == null);
     try std.testing.expect(Thinking.off.wire() == null);
-    try std.testing.expectEqualStrings("medium", Thinking.medium.wire().?);
+    try std.testing.expectEqualStrings("xhigh", Thinking.xhigh.wire().?);
 }
 
 /// 单次请求的模型覆盖：字段为 null 时回落到进程配置。
