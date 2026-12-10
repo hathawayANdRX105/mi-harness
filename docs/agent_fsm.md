@@ -110,7 +110,7 @@ pub const ActiveTurn = struct {
 ## 7. 可嵌入 Host
 
 `build.zig` 暴露 `mi_harness` module，入口 `src/root.zig`。宿主使用
-`runtime.Runtime.init(allocator, io, HostConfig)`；不启动 ACP、不创建 UDS。
+`host.Runtime.init(allocator, io, host.Config)`；不启动 ACP、不创建 UDS。
 ACP/CLI 仍是独立入口，继续使用同一 Agent/Scheduler 执行与持久化逻辑。
 
 - `HostConfig.database_path` 指定独立 SQLite 文件；配置、模型能力、选择和会话历史由
