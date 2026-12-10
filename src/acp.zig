@@ -27,10 +27,11 @@ const Model = @import("model.zig").Model;
 const model_contract = @import("model.zig");
 const Tool = @import("tool/root.zig").Tool;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
-const Storage = @import("storage/storage.zig").Storage;
-const SessionFilter = @import("storage/storage.zig").SessionFilter;
-const SessionSummary = @import("storage/storage.zig").SessionSummary;
-const WorkspaceInfo = @import("storage/storage.zig").WorkspaceInfo;
+const storage = @import("storage/root.zig");
+const Storage = storage.Storage;
+const SessionFilter = storage.SessionFilter;
+const SessionSummary = storage.SessionSummary;
+const WorkspaceInfo = storage.WorkspaceInfo;
 
 const Json = std.json;
 const Value = Json.Value;
@@ -836,71 +837,14 @@ pub const Server = struct {
     /// 仅列出指定目录下的直接子目录（不返回文件，减少体积和性能开销）。
     /// 缺省 `path` 时从 `home_dir` 起步，并校验 `path` 落在 `home_dir` 之下。
     fn handleWorkspaceDirs(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
-        const home = self.home_dir orelse "/";
-        const requested = stringParam(params, "path");
-        const target = if (requested) |p| blk: {
-            if (p.len == 0) break :blk home;
-            if (!std.fs.path.isAbsolute(p)) {
-                try sendError(out, a, id, -32602, "workspace/dirs: path must be absolute");
-                return;
-            }
-            break :blk p;
-        } else home;
-
-        const normalized_home = std.fs.path.resolve(a, &.{home}) catch return fail(out, a, id, error.OutOfMemory);
-        const normalized_target = std.fs.path.resolve(a, &.{target}) catch {
-            try sendError(out, a, id, -32602, "workspace/dirs: invalid path");
+        const listing = @import("runtime/directories.zig").list(a, self.io, self.home_dir orelse "/", stringParam(params, "path")) catch |err| {
+            if (err == error.OutOfMemory) return oomError(out, a, id);
+            try sendError(out, a, id, -32602, "workspace/dirs: directory unavailable or outside home");
             return;
         };
-
-        if (!isPathWithin(normalized_target, normalized_home)) {
-            try sendError(out, a, id, -32602, "workspace/dirs: path must be inside home directory");
-            return;
-        }
-
-        var dir = std.Io.Dir.openDirAbsolute(self.io, normalized_target, .{ .iterate = true }) catch |err| {
-            std.debug.print("acp: workspace/dirs open {s}: {s}\n", .{ normalized_target, @errorName(err) });
-            try sendError(out, a, id, -32602, "workspace/dirs: directory unavailable");
-            return;
-        };
-        defer dir.close(self.io);
-
-        var names: std.ArrayList([]const u8) = .empty;
-        var it = dir.iterate();
-        while (it.next(self.io) catch |err| {
-            std.debug.print("acp: workspace/dirs iterate {s}: {s}\n", .{ normalized_target, @errorName(err) });
-            try sendError(out, a, id, -32602, "workspace/dirs: failed to read directory");
-            return;
-        }) |entry| {
-            if (entry.kind != .directory) continue;
-            // 默认跳过隐藏目录（如 .git/.cache），避免噪音；若需要可后续加参数开关。
-            if (entry.name.len > 0 and entry.name[0] == '.') continue;
-            const duped = a.dupe(u8, entry.name) catch return oomError(out, a, id);
-            names.append(a, duped) catch return oomError(out, a, id);
-        }
-
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.ascii.lessThanIgnoreCase(lhs, rhs);
-            }
-        }.lessThan);
-
-        var dirs: Json.Array = .init(a);
-        for (names.items) |name| {
-            const full_path = std.fs.path.join(a, &.{ normalized_target, name }) catch return oomError(out, a, id);
-            const has_children = dirHasSubdirs(self.io, full_path);
-            var obj: Json.ObjectMap = .{};
-            obj.put(a, "name", .{ .string = name }) catch return oomError(out, a, id);
-            obj.put(a, "path", .{ .string = full_path }) catch return oomError(out, a, id);
-            obj.put(a, "hasChildren", .{ .bool = has_children }) catch return oomError(out, a, id);
-            dirs.append(.{ .object = obj }) catch return oomError(out, a, id);
-        }
-
-        var result: Json.ObjectMap = .{};
-        result.put(a, "home", .{ .string = normalized_home }) catch return oomError(out, a, id);
-        result.put(a, "path", .{ .string = normalized_target }) catch return oomError(out, a, id);
-        result.put(a, "dirs", .{ .array = dirs }) catch return oomError(out, a, id);
-        try sendResult(out, a, id, .{ .object = result });
+        const encoded = try Json.Stringify.valueAlloc(a, listing, .{});
+        const result = try Json.parseFromSliceLeaky(Value, a, encoded, .{});
+        try sendResult(out, a, id, result);
     }
 
     fn handleSessionLoad(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
@@ -1410,25 +1354,6 @@ fn intParam(params: Value, key: []const u8) ?i64 {
 
 fn parseSessionId(session_id: []const u8) ?u64 {
     return std.fmt.parseInt(u64, session_id, 10) catch null;
-}
-
-fn isPathWithin(path: []const u8, root: []const u8) bool {
-    if (std.mem.eql(u8, path, root)) return true;
-    if (std.mem.eql(u8, root, "/")) return path.len > 0 and path[0] == '/';
-    if (!std.mem.startsWith(u8, path, root)) return false;
-    return path.len > root.len and path[root.len] == '/';
-}
-
-fn dirHasSubdirs(io: std.Io, path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch return false) |entry| {
-        if (entry.kind != .directory) continue;
-        if (entry.name.len > 0 and entry.name[0] == '.') continue;
-        return true;
-    }
-    return false;
 }
 
 /// 会话列表状态枚举。

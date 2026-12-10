@@ -27,7 +27,7 @@ const acp_flag = @import("acp.zig").flag;
 const acp_uds_flag = @import("acp.zig").uds_flag;
 const tool_registry = @import("tool/root.zig").registry;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
-const Storage = @import("storage/storage.zig").Storage;
+const Storage = @import("storage/root.zig").Storage;
 
 /// 未设 KYMIDO_PROMPT 时的默认输入。
 const default_prompt = "Hello! Reply with one short sentence.";

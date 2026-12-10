@@ -19,12 +19,13 @@ pub const Record = @import("runtime/agent.zig").Record;
 pub const Part = @import("runtime/agent.zig").Part;
 pub const runtime = @import("runtime/root.zig");
 pub const Scheduler = @import("runtime/scheduler.zig").Scheduler;
-pub const Storage = @import("storage/storage.zig").Storage;
+pub const Storage = @import("storage/root.zig").Storage;
 pub const Tool = @import("tool/root.zig").Tool;
 pub const tool = @import("tool/root.zig");
 pub const config = @import("config/root.zig");
 pub const env = @import("config/env.zig");
 pub const context = @import("context/root.zig");
+pub const profiles = @import("storage/root.zig").profiles;
 
 test {
     _ = Model;
@@ -36,4 +37,6 @@ test {
     _ = env;
     _ = context;
     _ = config;
+    _ = runtime.Runtime;
+    _ = profiles;
 }

@@ -17,3 +17,6 @@ pub const ToolObserver = @import("agent.zig").ToolObserver;
 pub const Control = @import("agent.zig").Control;
 
 pub const Scheduler = @import("scheduler.zig").Scheduler;
+pub const Runtime = @import("host.zig").Runtime;
+pub const HostConfig = @import("host.zig").Config;
+pub const PreparedTurn = @import("host.zig").PreparedTurn;

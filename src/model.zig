@@ -140,6 +140,7 @@ pub const RequestConfig = struct {
     output_max: u32 = 0,
     supports_vision: bool = false,
     thinking: Thinking = .off,
+    headers: []const std.http.Header = &.{},
 };
 
 /// 持有 HTTP 客户端与一个请求级 arena。响应内存在下一次 request 前有效。
@@ -149,6 +150,8 @@ pub const OpenAiModel = struct {
     client: std.http.Client,
     config: OpenAiConfig,
     arena: std.heap.ArenaAllocator,
+    connection_mutex: std.Io.Mutex = .init,
+    active_stream: ?std.Io.net.Stream = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: OpenAiConfig) OpenAiModel {
         return .{
@@ -157,6 +160,13 @@ pub const OpenAiModel = struct {
             .config = config,
             .arena = std.heap.ArenaAllocator.init(allocator),
         };
+    }
+
+    /// 只关闭当前请求的网络方向，不释放由 request 持有的连接。
+    pub fn cancel(self: *OpenAiModel) void {
+        self.connection_mutex.lockUncancelable(self.client.io);
+        defer self.connection_mutex.unlock(self.client.io);
+        if (self.active_stream) |stream| stream.shutdown(self.client.io, .both) catch {};
     }
 
     pub fn deinit(self: *OpenAiModel) void {
@@ -171,6 +181,13 @@ pub const OpenAiModel = struct {
 };
 
 fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
+    return requestInner(context, caller_allocator, value) catch |err| {
+        if (value.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        return err;
+    };
+}
+
+fn requestInner(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
     const self: *OpenAiModel = @ptrCast(@alignCast(context));
     _ = self.arena.reset(.retain_capacity);
     const allocator = self.arena.allocator();
@@ -196,19 +213,35 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
     const base_url = std.mem.trimEnd(u8, if (cfg) |c| (c.base_url orelse self.config.base_url) else self.config.base_url, "/");
     const url = std.fmt.allocPrint(allocator, "{s}/chat/completions", .{base_url}) catch return error.OutOfMemory;
     const uri = std.Uri.parse(url) catch return error.Failed;
-    const api_key = if (cfg) |c| (c.api_key orelse self.config.api_key) else self.config.api_key;
-    const auth = std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key}) catch return error.OutOfMemory;
-
-    // 用底层 request 而不是 fetch：fetch 会把整个 body 收进 writer，天然没法流式。
-    var req = self.client.request(.POST, uri, .{ .extra_headers = &.{
-        .{ .name = "Authorization", .value = auth },
+    const custom_headers = if (cfg) |c| c.headers else &.{};
+    const overrides_auth = for (custom_headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) break true;
+    } else false;
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    if (!overrides_auth) {
+        const api_key = if (cfg) |c| (c.api_key orelse self.config.api_key) else self.config.api_key;
+        const auth = std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key}) catch return error.OutOfMemory;
+        try headers.append(allocator, .{ .name = "Authorization", .value = auth });
+    }
+    try headers.appendSlice(allocator, &.{
         .{ .name = "Content-Type", .value = "application/json" },
         .{ .name = "Accept", .value = "text/event-stream" },
-    } }) catch |err| {
+    });
+    try headers.appendSlice(allocator, custom_headers);
+    var req = self.client.request(.POST, uri, .{ .extra_headers = headers.items }) catch |err| {
         std.debug.print("model request failed: {s}\n", .{@errorName(err)});
         return error.Failed;
     };
     defer req.deinit();
+    self.connection_mutex.lockUncancelable(self.client.io);
+    self.active_stream = req.connection.?.stream_reader.stream;
+    self.connection_mutex.unlock(self.client.io);
+    defer {
+        self.connection_mutex.lockUncancelable(self.client.io);
+        self.active_stream = null;
+        self.connection_mutex.unlock(self.client.io);
+    }
+    if (value.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
     sendBody(&req, payload) catch |err| {
         std.debug.print("model request failed: {s}\n", .{@errorName(err)});

@@ -1,0 +1,11 @@
+.{
+    .name = .mi_harness,
+    .version = "0.1.0",
+    .fingerprint = 0x1b4ddfb9eda6e039,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
