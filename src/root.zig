@@ -18,6 +18,7 @@ pub const AgentEvent = @import("runtime/agent.zig").AgentEvent;
 pub const Record = @import("runtime/agent.zig").Record;
 pub const Part = @import("runtime/agent.zig").Part;
 pub const runtime = @import("runtime/root.zig");
+pub const host = @import("host.zig");
 pub const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 pub const Storage = @import("storage/root.zig").Storage;
 pub const Tool = @import("tool/root.zig").Tool;
@@ -37,6 +38,6 @@ test {
     _ = env;
     _ = context;
     _ = config;
-    _ = runtime.Runtime;
+    _ = host;
     _ = profiles;
 }

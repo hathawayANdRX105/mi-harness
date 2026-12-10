@@ -1,13 +1,13 @@
 //! 嵌入式 Harness：持有会话、模型客户端与本地 profile，协议适配器只调用公开方法。
 const std = @import("std");
-const Model = @import("../model.zig");
-const StorageModule = @import("../storage/root.zig");
+const Model = @import("model.zig");
+const StorageModule = @import("storage/root.zig");
 const ProfileModule = StorageModule.profiles;
 const ProfileStore = ProfileModule.Store;
 const Storage = StorageModule.Storage;
-const Context = @import("../context/root.zig");
-const AgentRuntime = @import("agent.zig");
-const Scheduler = @import("scheduler.zig").Scheduler;
+const Context = @import("context/root.zig");
+const AgentRuntime = @import("runtime/agent.zig");
+const Scheduler = @import("runtime/scheduler.zig").Scheduler;
 
 pub const Error = std.mem.Allocator.Error || Storage.Error || Scheduler.Error || ProfileModule.Error || error{
     Busy,
@@ -21,7 +21,7 @@ pub const Config = struct {
     database_path: []const u8,
     cwd: []const u8,
     home_dir: ?[]const u8 = null,
-    tools: []const @import("../tool/root.zig").Tool = &.{},
+    tools: []const @import("tool/root.zig").Tool = &.{},
     max_iters: u32 = 8,
     model: Model.OpenAiConfig = .{ .base_url = "", .api_key = "", .model = "" },
     context_options: Context.Options = .initial,
@@ -39,8 +39,8 @@ pub const PreparedTurn = struct {
     config: Model.RequestConfig,
 };
 
-/// In-process owner for Harness storage, model execution, and session operations.
-/// Callers that need streaming run `prompt` on their worker and forward Observer events.
+/// 进程内 Harness 的所有者：存储、模型执行与会话操作都由这里编排。
+/// 需要流式的调用方在 worker 上运行 `prompt` 并转发 Observer 事件。
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -58,6 +58,7 @@ pub const Runtime = struct {
     closing: bool = false,
     cancellation: std.atomic.Value(bool) = .init(false),
 
+    // ── 生命周期 ─────────────────────────────────────────
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !*Runtime {
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
@@ -103,7 +104,7 @@ pub const Runtime = struct {
         return self;
     }
 
-    /// Stop accepting turns, cancel the active turn, then release borrowed runtime state.
+    /// 停止接收 turn，取消当前 turn，然后释放借用的运行时资源。
     pub fn deinit(self: *Runtime) void {
         self.mutex.lockUncancelable(self.io);
         self.closing = true;
@@ -129,6 +130,7 @@ pub const Runtime = struct {
         return .{ .enabled = true, .active = self.active, .session_id = self.active_session_id };
     }
 
+    // ── profile 与模型 ───────────────────────────────────
     pub fn listModels(self: *Runtime, allocator: std.mem.Allocator) ProfileModule.Error!ProfileModule.Catalog {
         return self.profiles.list(allocator);
     }
@@ -151,9 +153,10 @@ pub const Runtime = struct {
 
     pub fn discoverModels(self: *Runtime, allocator: std.mem.Allocator, profile_key: []const u8) ![]const []const u8 {
         const credentials = try self.profiles.credentials(allocator, profile_key);
-        return @import("../discovery.zig").fetch(allocator, self.io, credentials);
+        return @import("model_discovery.zig").fetch(allocator, self.io, credentials);
     }
 
+    // ── 会话与工作区 ────────────────────────────────────
     pub fn createSession(self: *Runtime, cwd: ?[]const u8, title: ?[]const u8) Error!u64 {
         self.lockIdle() catch return error.Busy;
         defer self.mutex.unlock(self.io);
@@ -220,10 +223,11 @@ pub const Runtime = struct {
         return self.scheduler.ensureWorkspace(path, title);
     }
 
-    pub fn listDirectories(self: *Runtime, allocator: std.mem.Allocator, path: ?[]const u8) !@import("directories.zig").Listing {
-        return @import("directories.zig").list(allocator, self.io, self.home_dir, path);
+    pub fn listDirectories(self: *Runtime, allocator: std.mem.Allocator, path: ?[]const u8) !@import("workspace.zig").Listing {
+        return @import("workspace.zig").list(allocator, self.io, self.home_dir, path);
     }
 
+    // ── turn 准入与执行 ─────────────────────────────────
     /// 在返回 HTTP 响应前完成校验与准入，返回值由 runPrepared 或 abortPrepared 接管。
     pub fn prepareTurn(
         self: *Runtime,

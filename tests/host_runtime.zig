@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("mi_harness");
-const Host = harness.runtime.Runtime;
+const Host = harness.host.Runtime;
 
 fn databasePath(tmp: *std.testing.TmpDir) ![]u8 {
     return std.fs.path.resolve(std.testing.allocator, &.{ std.testing.TmpDir.parent_dir_path, tmp.sub_path[0..], "sessions.db" });

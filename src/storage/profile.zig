@@ -1,4 +1,4 @@
-//! Provider profiles and model capabilities stored by the Harness session store.
+//! Harness 自己拥有的 provider profile 与模型能力，和会话历史共用同一个 SQLite 文件。
 
 const std = @import("std");
 const model = @import("../model.zig");
@@ -50,7 +50,7 @@ pub const Catalog = struct {
     selected: Selection,
 };
 
-/// Null `keys`, `headers`, and `icon` preserve the current profile fields.
+/// `keys`、`headers` 与 `icon` 为 null 时保持 profile 现有字段。
 pub const ProfileSave = struct {
     profile_key: []const u8,
     name: ?[]const u8 = null,
@@ -92,7 +92,7 @@ pub const Credentials = struct {
     headers: []const std.http.Header,
 };
 
-/// The store serializes access with the same mutex that protects session history.
+/// store 与保护会话历史的 mutex 是同一把，所有读写都串行化。
 pub const Store = struct {
     storage: *Storage,
 
@@ -290,7 +290,7 @@ pub const Store = struct {
         _ = try stmt.step();
     }
 
-    /// Imports one profile atomically and preserves all edits after the first successful import.
+    /// 一次性导入一个 profile；首次成功后不再覆盖已有编辑。
     pub fn importProfile(self: *Store, allocator: std.mem.Allocator, input: ProfileImport) Error!bool {
         const storage = self.storage;
         storage.mutex.lockUncancelable(storage.io);
@@ -342,7 +342,7 @@ pub const Store = struct {
         return .{ .base_url = base_url, .api_key = api_key, .headers = try parseHeaders(allocator, value), .channel_type = try stmt.columnText(allocator, 3) };
     }
 
-    /// Resolves a configured profile without exposing its key in catalog views.
+    /// 解析已配置的 profile 供一次请求使用，目录视图不暴露 key。
     pub fn resolveRequest(self: *Store, allocator: std.mem.Allocator, profile_key: []const u8, model_name: []const u8, thinking: []const u8) Error!model.RequestConfig {
         if (profile_key.len == 0) return error.ProfileRequired;
         if (model_name.len == 0) return error.ModelRequired;
@@ -397,7 +397,7 @@ fn parseHeaders(allocator: std.mem.Allocator, value: std.json.Value) Error![]con
 }
 
 fn existingText(allocator: std.mem.Allocator, conn: *sqlite.Conn, profile_key: []const u8, column: []const u8, fallback: []const u8) Error![]const u8 {
-    // Column names are selected only by internal call sites; values stay bound.
+    // 列名只由内部调用点选择，值始终走绑定参数。
     const sql = if (std.mem.eql(u8, column, "keys_json"))
         "SELECT keys_json FROM harness_profiles WHERE profile_key = ?1"
     else if (std.mem.eql(u8, column, "headers_json"))

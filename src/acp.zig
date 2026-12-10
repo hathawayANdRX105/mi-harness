@@ -837,7 +837,7 @@ pub const Server = struct {
     /// 仅列出指定目录下的直接子目录（不返回文件，减少体积和性能开销）。
     /// 缺省 `path` 时从 `home_dir` 起步，并校验 `path` 落在 `home_dir` 之下。
     fn handleWorkspaceDirs(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
-        const listing = @import("runtime/directories.zig").list(a, self.io, self.home_dir orelse "/", stringParam(params, "path")) catch |err| {
+        const listing = @import("workspace.zig").list(a, self.io, self.home_dir orelse "/", stringParam(params, "path")) catch |err| {
             if (err == error.OutOfMemory) return oomError(out, a, id);
             try sendError(out, a, id, -32602, "workspace/dirs: directory unavailable or outside home");
             return;

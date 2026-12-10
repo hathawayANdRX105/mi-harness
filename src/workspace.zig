@@ -1,4 +1,4 @@
-//! Workspace directory browsing shared by embedded and ACP hosts.
+//! 工作区目录浏览：嵌入 Host 与 ACP 共用，列出的路径必须落在 home 目录内。
 const std = @import("std");
 
 pub const Entry = struct { name: []const u8, path: []const u8, hasChildren: bool };
