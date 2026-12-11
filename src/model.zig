@@ -2,6 +2,7 @@
 //! 端点 / 密钥 / 模型名来自 Config（src/config/root.zig）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Tool = @import("tool/root.zig").Tool;
 const Record = @import("runtime/agent.zig").Record;
 const Context = @import("context/root.zig");
@@ -209,6 +210,20 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
         return error.Failed;
     };
     defer req.deinit();
+
+    // 上游 SSE 长时间无数据时让读操作超时失败：
+    // turn 以 failed 收尾并回 ACP 响应，而不是永久停在 modeling。
+    if (builtin.os.tag != .windows) {
+        if (req.connection) |conn| {
+            const idle: std.posix.timeval = .{ .sec = 180, .usec = 0 };
+            std.posix.setsockopt(
+                conn.stream_reader.stream.socket.handle,
+                std.posix.SOL.SOCKET,
+                std.posix.SO.RCVTIMEO,
+                std.mem.asBytes(&idle),
+            ) catch {};
+        }
+    }
 
     sendBody(&req, payload) catch |err| {
         std.debug.print("model request failed: {s}\n", .{@errorName(err)});
