@@ -24,12 +24,14 @@ const AgentState = @import("runtime/agent.zig").AgentState;
 const StopReason = @import("runtime/agent.zig").StopReason;
 const ToolEvent = @import("runtime/agent.zig").ToolEvent;
 const Model = @import("model.zig").Model;
+const model_contract = @import("model.zig");
 const Tool = @import("tool/root.zig").Tool;
 const Scheduler = @import("runtime/scheduler.zig").Scheduler;
-const Storage = @import("storage/storage.zig").Storage;
-const SessionFilter = @import("storage/storage.zig").SessionFilter;
-const SessionSummary = @import("storage/storage.zig").SessionSummary;
-const WorkspaceInfo = @import("storage/storage.zig").WorkspaceInfo;
+const storage = @import("storage/root.zig");
+const Storage = storage.Storage;
+const SessionFilter = storage.SessionFilter;
+const SessionSummary = storage.SessionSummary;
+const WorkspaceInfo = storage.WorkspaceInfo;
 
 const Json = std.json;
 const Value = Json.Value;
@@ -179,6 +181,37 @@ const SessionObserver = struct {
     }
 };
 
+/// ACP 请求携带的模型覆盖；字符串由本结构持有，turn 结束时释放。
+const OwnedRequestConfig = struct {
+    base_url: ?[]u8 = null,
+    api_key: ?[]u8 = null,
+    model: ?[]u8 = null,
+    context_window: ?u32 = null,
+    output_max: u32 = 0,
+    supports_vision: bool = false,
+    thinking: model_contract.Thinking = .off,
+
+    fn deinit(self: *OwnedRequestConfig, allocator: std.mem.Allocator) void {
+        if (self.base_url) |v| allocator.free(v);
+        if (self.api_key) |v| allocator.free(v);
+        if (self.model) |v| allocator.free(v);
+        self.* = .{};
+    }
+
+    /// 借用自身字段构造一次请求配置；只在该结构存活期间有效。
+    fn request(self: OwnedRequestConfig) model_contract.RequestConfig {
+        return .{
+            .base_url = self.base_url,
+            .api_key = self.api_key,
+            .model = self.model,
+            .context_window = self.context_window,
+            .output_max = self.output_max,
+            .supports_vision = self.supports_vision,
+            .thinking = self.thinking,
+        };
+    }
+};
+
 /// 一个正在运行的 turn。
 /// worker 线程跑循环，主线程通过 `cancel` 通知取消、通过 `done` 观察完成。
 /// session_id / text / request_id 是跨线程存活副本，由 deinit 释放。
@@ -193,11 +226,14 @@ const WorkerTurn = struct {
     session_id: []u8,
     text: []u8,
     out: Out,
+    /// 本轮模型覆盖；字符串由本结构持有。
+    request_config: ?OwnedRequestConfig = null,
 
     fn deinit(self: *WorkerTurn, allocator: std.mem.Allocator) void {
         self.request_id.deinit(allocator);
         allocator.free(self.session_id);
         allocator.free(self.text);
+        if (self.request_config) |*cfg| cfg.deinit(allocator);
     }
 };
 
@@ -801,71 +837,14 @@ pub const Server = struct {
     /// 仅列出指定目录下的直接子目录（不返回文件，减少体积和性能开销）。
     /// 缺省 `path` 时从 `home_dir` 起步，并校验 `path` 落在 `home_dir` 之下。
     fn handleWorkspaceDirs(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
-        const home = self.home_dir orelse "/";
-        const requested = stringParam(params, "path");
-        const target = if (requested) |p| blk: {
-            if (p.len == 0) break :blk home;
-            if (!std.fs.path.isAbsolute(p)) {
-                try sendError(out, a, id, -32602, "workspace/dirs: path must be absolute");
-                return;
-            }
-            break :blk p;
-        } else home;
-
-        const normalized_home = std.fs.path.resolve(a, &.{home}) catch return fail(out, a, id, error.OutOfMemory);
-        const normalized_target = std.fs.path.resolve(a, &.{target}) catch {
-            try sendError(out, a, id, -32602, "workspace/dirs: invalid path");
+        const listing = @import("workspace.zig").list(a, self.io, self.home_dir orelse "/", stringParam(params, "path")) catch |err| {
+            if (err == error.OutOfMemory) return oomError(out, a, id);
+            try sendError(out, a, id, -32602, "workspace/dirs: directory unavailable or outside home");
             return;
         };
-
-        if (!isPathWithin(normalized_target, normalized_home)) {
-            try sendError(out, a, id, -32602, "workspace/dirs: path must be inside home directory");
-            return;
-        }
-
-        var dir = std.Io.Dir.openDirAbsolute(self.io, normalized_target, .{ .iterate = true }) catch |err| {
-            std.debug.print("acp: workspace/dirs open {s}: {s}\n", .{ normalized_target, @errorName(err) });
-            try sendError(out, a, id, -32602, "workspace/dirs: directory unavailable");
-            return;
-        };
-        defer dir.close(self.io);
-
-        var names: std.ArrayList([]const u8) = .empty;
-        var it = dir.iterate();
-        while (it.next(self.io) catch |err| {
-            std.debug.print("acp: workspace/dirs iterate {s}: {s}\n", .{ normalized_target, @errorName(err) });
-            try sendError(out, a, id, -32602, "workspace/dirs: failed to read directory");
-            return;
-        }) |entry| {
-            if (entry.kind != .directory) continue;
-            // 默认跳过隐藏目录（如 .git/.cache），避免噪音；若需要可后续加参数开关。
-            if (entry.name.len > 0 and entry.name[0] == '.') continue;
-            const duped = a.dupe(u8, entry.name) catch return oomError(out, a, id);
-            names.append(a, duped) catch return oomError(out, a, id);
-        }
-
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.ascii.lessThanIgnoreCase(lhs, rhs);
-            }
-        }.lessThan);
-
-        var dirs: Json.Array = .init(a);
-        for (names.items) |name| {
-            const full_path = std.fs.path.join(a, &.{ normalized_target, name }) catch return oomError(out, a, id);
-            const has_children = dirHasSubdirs(self.io, full_path);
-            var obj: Json.ObjectMap = .{};
-            obj.put(a, "name", .{ .string = name }) catch return oomError(out, a, id);
-            obj.put(a, "path", .{ .string = full_path }) catch return oomError(out, a, id);
-            obj.put(a, "hasChildren", .{ .bool = has_children }) catch return oomError(out, a, id);
-            dirs.append(.{ .object = obj }) catch return oomError(out, a, id);
-        }
-
-        var result: Json.ObjectMap = .{};
-        result.put(a, "home", .{ .string = normalized_home }) catch return oomError(out, a, id);
-        result.put(a, "path", .{ .string = normalized_target }) catch return oomError(out, a, id);
-        result.put(a, "dirs", .{ .array = dirs }) catch return oomError(out, a, id);
-        try sendResult(out, a, id, .{ .object = result });
+        const encoded = try Json.Stringify.valueAlloc(a, listing, .{});
+        const result = try Json.parseFromSliceLeaky(Value, a, encoded, .{});
+        try sendResult(out, a, id, result);
     }
 
     fn handleSessionLoad(self: *Server, out: Out, a: std.mem.Allocator, id: Value, params: Value) !void {
@@ -944,27 +923,94 @@ pub const Server = struct {
         try sendResult(out, a, id, .{ .object = .{} });
     }
 
-    /// 从请求里提取并复制跨线程存活的数据：request_id / session_id / text。
-    /// 放在 turn 创建之前：失败时各退各的，不会留下半初始化的 WorkerTurn。
-    fn prepareTurnData(allocator: std.mem.Allocator, id: Value, session_id: []const u8, text: []const u8) !TurnData {
+    /// 从请求里提取并复制跨线程存活的数据：request_id / session_id / text /
+    /// 可选的模型覆盖。放在 turn 创建之前：失败时各退各的，不会留下半初始化的 WorkerTurn。
+    fn prepareTurnData(allocator: std.mem.Allocator, id: Value, session_id: []const u8, text: []const u8, params: Value) !TurnData {
         var data: TurnData = .{
             .request_id = try RequestId.from(allocator, id),
             .session_id = try allocator.dupe(u8, session_id),
             .text = try allocator.dupe(u8, text),
         };
         errdefer data.deinit(allocator);
+        data.request_config = try parseRequestConfig(allocator, params);
         return data;
+    }
+
+    /// 解析 ACP 的 model 对象与 thinking 字段；字段缺失时回落到进程配置。
+    fn parseRequestConfig(allocator: std.mem.Allocator, params: Value) !?OwnedRequestConfig {
+        if (params != .object) return null;
+        var cfg: OwnedRequestConfig = .{};
+        errdefer cfg.deinit(allocator);
+        var active = false;
+
+        if (params.object.get("model")) |model_value| {
+            if (stringField(model_value, "baseUrl")) |text| {
+                cfg.base_url = try allocator.dupe(u8, text);
+                active = true;
+            }
+            if (stringField(model_value, "apiKey")) |text| {
+                cfg.api_key = try allocator.dupe(u8, text);
+                active = true;
+            }
+            if (stringField(model_value, "name")) |text| {
+                cfg.model = try allocator.dupe(u8, text);
+                active = true;
+            }
+            if (intField(model_value, "contextWindow")) |number| {
+                if (number > 0) {
+                    if (std.math.cast(u32, number)) |window| cfg.context_window = window;
+                    active = true;
+                }
+            }
+            if (intField(model_value, "outputMax")) |number| {
+                if (number > 0) {
+                    cfg.output_max = std.math.cast(u32, number) orelse 0;
+                    active = true;
+                }
+            }
+            if (boolField(model_value, "supportsVision")) |supports| {
+                cfg.supports_vision = supports;
+                active = true;
+            }
+        }
+        if (params.object.get("thinking")) |thinking_value| {
+            if (thinking_value == .string) {
+                cfg.thinking = model_contract.Thinking.parse(thinking_value.string) orelse .off;
+                active = true;
+            }
+        }
+        return if (active) cfg else null;
+    }
+
+    fn stringField(value: Value, key: []const u8) ?[]const u8 {
+        if (value != .object) return null;
+        const field = value.object.get(key) orelse return null;
+        return if (field == .string) field.string else null;
+    }
+
+    fn intField(value: Value, key: []const u8) ?i64 {
+        if (value != .object) return null;
+        const field = value.object.get(key) orelse return null;
+        return if (field == .integer) field.integer else null;
+    }
+
+    fn boolField(value: Value, key: []const u8) ?bool {
+        if (value != .object) return null;
+        const field = value.object.get(key) orelse return null;
+        return if (field == .bool) field.bool else null;
     }
 
     const TurnData = struct {
         request_id: RequestId,
         session_id: []u8,
         text: []u8,
+        request_config: ?OwnedRequestConfig = null,
 
         fn deinit(self: *TurnData, allocator: std.mem.Allocator) void {
             self.request_id.deinit(allocator);
             allocator.free(self.session_id);
             allocator.free(self.text);
+            if (self.request_config) |*cfg| cfg.deinit(allocator);
         }
     };
 
@@ -1015,7 +1061,7 @@ pub const Server = struct {
         // 所有权用标志位控制：spawn 成功前任何失败路径都由 defer 清理，
         // 成功后交给 reap/joinAll。不能叠用 errdefer——LIFO 顺序下
         // 两个 errdefer 会在错误路径上重复 deinit（曾导致 double free）。
-        var data = prepareTurnData(self.allocator, id, session_id, text) catch {
+        var data = prepareTurnData(self.allocator, id, session_id, text, params) catch {
             scheduler.abortAgentTurn(agent_id, .{ .failed = "out of memory" });
             return sendError(out, a, id, -32603, "out of memory");
         };
@@ -1042,6 +1088,7 @@ pub const Server = struct {
             .session_id = data.session_id,
             .text = data.text,
             .out = out,
+            .request_config = data.request_config,
         };
         // 三个堆字段已被 turn 接管：之后的失败路径只由 turn_owned 的 defer 清理。
         data_owned = false;
@@ -1076,6 +1123,36 @@ pub const Server = struct {
     }
 };
 
+test "session/prompt 解析模型覆盖参数" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params = try std.json.parseFromSliceLeaky(
+        Value,
+        a,
+        \\{"sessionId":"1","prompt":[{"type":"text","text":"hi"}],
+        \\ "model":{"baseUrl":"http://127.0.0.1:8080/v1","apiKey":"sk-x","name":"test-model",
+        \\          "contextWindow":64000,"outputMax":2048,"supportsVision":true},
+        \\ "thinking":"high"}
+    ,
+        .{},
+    );
+
+    var cfg = (try Server.parseRequestConfig(std.testing.allocator, params)).?;
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/v1", cfg.base_url.?);
+    try std.testing.expectEqualStrings("sk-x", cfg.api_key.?);
+    try std.testing.expectEqualStrings("test-model", cfg.model.?);
+    try std.testing.expectEqual(@as(?u32, 64000), cfg.context_window);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.output_max);
+    try std.testing.expect(cfg.supports_vision);
+    try std.testing.expectEqual(model_contract.Thinking.high, cfg.thinking);
+
+    // 没有模型字段时不产生覆盖，harness 继续用自己的配置。
+    const bare = try std.json.parseFromSliceLeaky(Value, a, "{\"sessionId\":\"1\"}", .{});
+    try std.testing.expect((try Server.parseRequestConfig(std.testing.allocator, bare)) == null);
+}
+
 /// worker 线程：跑一个 turn，把停止原因作为响应发回客户端。
 /// turn 期间的所有 stdout 输出（observer 的帧 + 结果帧）都由它发出；
 /// 与主线程的帧输出通过 Server.write_mutex 串行化。
@@ -1092,7 +1169,10 @@ fn turnWorker(turn: *WorkerTurn) void {
     const run_result = turn.scheduler.runTurn(turn.agent_id, turn.text, .{
         .model = .{ .context = &observer, .onDelta = SessionObserver.onDelta },
         .tool = .{ .context = &observer, .onEvent = SessionObserver.onToolEvent },
-    }, .{ .cancel = &turn.cancel });
+    }, .{
+        .cancel = &turn.cancel,
+        .model_config = if (turn.request_config) |cfg| cfg.request() else null,
+    });
 
     const request_value = turn.request_id.toValue(a) catch .null;
 
@@ -1274,25 +1354,6 @@ fn intParam(params: Value, key: []const u8) ?i64 {
 
 fn parseSessionId(session_id: []const u8) ?u64 {
     return std.fmt.parseInt(u64, session_id, 10) catch null;
-}
-
-fn isPathWithin(path: []const u8, root: []const u8) bool {
-    if (std.mem.eql(u8, path, root)) return true;
-    if (std.mem.eql(u8, root, "/")) return path.len > 0 and path[0] == '/';
-    if (!std.mem.startsWith(u8, path, root)) return false;
-    return path.len > root.len and path[root.len] == '/';
-}
-
-fn dirHasSubdirs(io: std.Io, path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch return false) |entry| {
-        if (entry.kind != .directory) continue;
-        if (entry.name.len > 0 and entry.name[0] == '.') continue;
-        return true;
-    }
-    return false;
 }
 
 /// 会话列表状态枚举。

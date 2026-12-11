@@ -106,3 +106,23 @@ pub const ActiveTurn = struct {
 3. `Agent.run` 通过 `Agent.step(event)` 推进状态，保留 `run()` 适配器。
 4. ACP 删除 `Server.running` 状态语义，改为 `sessionId -> *Agent`。
 5. kymido 只保留连接事实；前端只留乐观 pending，刷新以 Agent 快照为准。
+
+## 7. 可嵌入 Host
+
+`build.zig` 暴露 `mi_harness` module，入口 `src/root.zig`。宿主使用
+`host.Runtime.init(allocator, io, host.Config)`；不启动 ACP、不创建 UDS。
+ACP/CLI 仍是独立入口，继续使用同一 Agent/Scheduler 执行与持久化逻辑。
+
+- `HostConfig.database_path` 指定独立 SQLite 文件；配置、模型能力、选择和会话历史由
+  Harness 管理，不依赖 kymido 的 `channel` 或 server schema。
+- profiles schema 随会话库的 `PRAGMA user_version` 阶梯升级（当前 v5），包含 profile 的 endpoint、keys、headers、icon
+  与模型 context/output/efforts；目录视图只给 key 数量，不暴露 key 字节。
+- Host 可在未配置模型时打开；prompt 返回 `ProfileRequired`，不选择任意目录模型。
+  `prepareTurn` 先验证显式选择与能力，再进入 Busy；`runPrepared`/`abortPrepared` 接管资源。
+- 同一 Host 最多一个活动 turn。取消唤醒阻塞网络读取；关闭等待 turn 完成后，才释放
+  Scheduler、模型连接和 Storage。宿主仍须停止自己的请求入口并 join 传输 worker。
+- `importProfile` 按 profile key 做一次性拷贝；已存在的 profile 不被重新导入覆盖。
+  relay 旧表解析属于应用的显式迁移命令，不属于 Harness 常态查询。
+- `zig build test` 包含 Host 的配置恢复、旧版本升级与导入回滚回归；真实上游测试只有在
+  `KYMIDO_LIVE=1` 及相应凭据配置时才执行。
+

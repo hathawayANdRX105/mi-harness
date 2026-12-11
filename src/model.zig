@@ -41,6 +41,8 @@ pub const Model = struct {
         cancel: ?*const std.atomic.Value(bool) = null,
         /// 压缩策略参数（窗口/阈值）；默认值即可，测试注入小窗口验证 S1/S2。
         context_options: Context.Options = .initial,
+        /// 可选：本轮覆盖进程默认的模型端点与思考程度。
+        request_config: ?RequestConfig = null,
     };
     pub const Response = struct {
         text: []const u8,
@@ -102,6 +104,45 @@ pub const Model = struct {
 
 pub const OpenAiConfig = struct { base_url: []const u8, api_key: []const u8, model: []const u8 };
 
+/// 思考程度：off 不发字段；其余原样作为 OpenAI 兼容的 reasoning_effort。
+pub const Thinking = enum {
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+    max,
+    ultra,
+
+    pub fn parse(text: []const u8) ?Thinking {
+        return std.meta.stringToEnum(Thinking, text);
+    }
+
+    pub fn wire(self: Thinking) ?[]const u8 {
+        return if (self == .off) null else @tagName(self);
+    }
+};
+
+test "Thinking 解析与线上取值" {
+    try std.testing.expectEqual(Thinking.ultra, Thinking.parse("ultra").?);
+    try std.testing.expect(Thinking.parse("extreme") == null);
+    try std.testing.expect(Thinking.off.wire() == null);
+    try std.testing.expectEqualStrings("xhigh", Thinking.xhigh.wire().?);
+}
+
+/// 单次请求的模型覆盖：字段为 null 时回落到进程配置。
+/// 由控制面按渠道解析后通过 ACP 传入；这里不持久化任何密钥。
+pub const RequestConfig = struct {
+    base_url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    context_window: ?u32 = null,
+    output_max: u32 = 0,
+    supports_vision: bool = false,
+    thinking: Thinking = .off,
+    headers: []const std.http.Header = &.{},
+};
+
 /// 持有 HTTP 客户端与一个请求级 arena。响应内存在下一次 request 前有效。
 /// 调用方必须在下次请求前把需要保留的内容复制出去。Agent 会 deepDupe 进历史。
 pub const OpenAiModel = struct {
@@ -109,6 +150,8 @@ pub const OpenAiModel = struct {
     client: std.http.Client,
     config: OpenAiConfig,
     arena: std.heap.ArenaAllocator,
+    connection_mutex: std.Io.Mutex = .init,
+    active_stream: ?std.Io.net.Stream = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: OpenAiConfig) OpenAiModel {
         return .{
@@ -117,6 +160,13 @@ pub const OpenAiModel = struct {
             .config = config,
             .arena = std.heap.ArenaAllocator.init(allocator),
         };
+    }
+
+    /// 只关闭当前请求的网络方向，不释放由 request 持有的连接。
+    pub fn cancel(self: *OpenAiModel) void {
+        self.connection_mutex.lockUncancelable(self.client.io);
+        defer self.connection_mutex.unlock(self.client.io);
+        if (self.active_stream) |stream| stream.shutdown(self.client.io, .both) catch {};
     }
 
     pub fn deinit(self: *OpenAiModel) void {
@@ -131,6 +181,13 @@ pub const OpenAiModel = struct {
 };
 
 fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
+    return requestInner(context, caller_allocator, value) catch |err| {
+        if (value.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        return err;
+    };
+}
+
+fn requestInner(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Model.Request) Model.CallError!Model.Response {
     const self: *OpenAiModel = @ptrCast(@alignCast(context));
     _ = self.arena.reset(.retain_capacity);
     const allocator = self.arena.allocator();
@@ -140,28 +197,51 @@ fn request(context: *anyopaque, caller_allocator: std.mem.Allocator, value: Mode
     try appendHistory(allocator, &messages, value.history, value.context_options);
 
     var body: Json.ObjectMap = .{};
-    try body.put(allocator, "model", .{ .string = self.config.model });
+    const cfg = value.request_config;
+    const model_name = if (cfg) |c| (c.model orelse self.config.model) else self.config.model;
+    try body.put(allocator, "model", .{ .string = model_name });
     try body.put(allocator, "messages", .{ .array = messages });
     try body.put(allocator, "stream", .{ .bool = true });
     if (try buildTools(allocator, value.tools)) |tools| try body.put(allocator, "tools", tools);
+    if (cfg) |c| {
+        if (c.thinking.wire()) |effort| try body.put(allocator, "reasoning_effort", .{ .string = effort });
+        if (c.output_max > 0) try body.put(allocator, "max_tokens", .{ .integer = c.output_max });
+    }
 
     const payload = Json.Stringify.valueAlloc(allocator, Value{ .object = body }, .{}) catch return error.OutOfMemory;
 
-    const base_url = std.mem.trimEnd(u8, self.config.base_url, "/");
+    const base_url = std.mem.trimEnd(u8, if (cfg) |c| (c.base_url orelse self.config.base_url) else self.config.base_url, "/");
     const url = std.fmt.allocPrint(allocator, "{s}/chat/completions", .{base_url}) catch return error.OutOfMemory;
     const uri = std.Uri.parse(url) catch return error.Failed;
-    const auth = std.fmt.allocPrint(allocator, "Bearer {s}", .{self.config.api_key}) catch return error.OutOfMemory;
-
-    // 用底层 request 而不是 fetch：fetch 会把整个 body 收进 writer，天然没法流式。
-    var req = self.client.request(.POST, uri, .{ .extra_headers = &.{
-        .{ .name = "Authorization", .value = auth },
+    const custom_headers = if (cfg) |c| c.headers else &.{};
+    const overrides_auth = for (custom_headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) break true;
+    } else false;
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    if (!overrides_auth) {
+        const api_key = if (cfg) |c| (c.api_key orelse self.config.api_key) else self.config.api_key;
+        const auth = std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key}) catch return error.OutOfMemory;
+        try headers.append(allocator, .{ .name = "Authorization", .value = auth });
+    }
+    try headers.appendSlice(allocator, &.{
         .{ .name = "Content-Type", .value = "application/json" },
         .{ .name = "Accept", .value = "text/event-stream" },
-    } }) catch |err| {
+    });
+    try headers.appendSlice(allocator, custom_headers);
+    var req = self.client.request(.POST, uri, .{ .extra_headers = headers.items }) catch |err| {
         std.debug.print("model request failed: {s}\n", .{@errorName(err)});
         return error.Failed;
     };
     defer req.deinit();
+    self.connection_mutex.lockUncancelable(self.client.io);
+    self.active_stream = req.connection.?.stream_reader.stream;
+    self.connection_mutex.unlock(self.client.io);
+    defer {
+        self.connection_mutex.lockUncancelable(self.client.io);
+        self.active_stream = null;
+        self.connection_mutex.unlock(self.client.io);
+    }
+    if (value.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
     sendBody(&req, payload) catch |err| {
         std.debug.print("model request failed: {s}\n", .{@errorName(err)});

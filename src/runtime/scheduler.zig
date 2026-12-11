@@ -12,10 +12,11 @@ const Record = @import("agent.zig").Record;
 const Observer = @import("agent.zig").Observer;
 const Control = @import("agent.zig").Control;
 const StopReason = @import("agent.zig").StopReason;
-const Storage = @import("../storage/storage.zig").Storage;
-const SessionFilter = @import("../storage/storage.zig").SessionFilter;
-const SessionSummary = @import("../storage/storage.zig").SessionSummary;
-const WorkspaceInfo = @import("../storage/storage.zig").WorkspaceInfo;
+const storage_root = @import("../storage/root.zig");
+const Storage = storage_root.Storage;
+const SessionFilter = storage_root.SessionFilter;
+const SessionSummary = storage_root.SessionSummary;
+const WorkspaceInfo = storage_root.WorkspaceInfo;
 const Context = @import("../context/root.zig");
 
 pub const Scheduler = struct {
@@ -152,12 +153,10 @@ pub const Scheduler = struct {
         try self.register(agent);
     }
 
-    /// 只恢复「确实存在历史」的 Agent；没有历史返回 `SessionNotFound`。
-    /// ACP 的 session/load 用这个：加载一个不存在的会话必须报错，
-    /// 不能静默变成新建，更不能为客户端指定的任意 id 创建历史记录。
+    /// 恢复已保存的会话，空会话也保留其稳定编号。
     pub fn restoreExisting(self: *Scheduler, agent_id: u64) Error!void {
         if (self.agents.contains(agent_id)) return;
-        if (!try self.storage.hasHistory(agent_id)) return error.SessionNotFound;
+        _ = try self.storage.sessionArchived(agent_id);
         try self.restore(agent_id);
     }
 
@@ -215,11 +214,15 @@ pub const Scheduler = struct {
         return self.storage.ensureWorkspace(path, title);
     }
     /// 新建一个空 Agent 并注册，返回它的 id。
-    /// 跳过已注册或已有 entries 的 id，避免新会话与旧历史共用编号。
+    /// 跳过已注册或已保存的会话，避免重启后复用空会话编号。
     pub fn create(self: *Scheduler) Error!u64 {
         var agent_id = self.next_agent_id;
         while (true) {
-            const taken = self.agents.contains(agent_id) or try self.storage.hasHistory(agent_id);
+            const persisted = if (self.storage.sessionArchived(agent_id)) |_| true else |err| switch (err) {
+                error.SessionNotFound => false,
+                else => return err,
+            };
+            const taken = self.agents.contains(agent_id) or persisted or try self.storage.hasHistory(agent_id);
             if (!taken) {
                 try self.register(Agent{ .id = agent_id, .allocator = self.allocator });
                 self.next_agent_id = if (agent_id == std.math.maxInt(u64)) agent_id else agent_id + 1;
@@ -245,6 +248,10 @@ pub const Scheduler = struct {
             return error.Busy;
         // 压缩策略统一由调度层注入，Agent 不感知配置来源。
         agent.context_options = self.context_options;
+        // 本轮选择的模型可覆盖上下文窗口；压缩阈值按窗口占比计算。
+        if (control.model_config) |cfg| {
+            if (cfg.context_window) |window| agent.context_options.window_tokens = window;
+        }
         const history_start = agent.records.items.len;
         const next_id_before = agent.next_id;
         const next_turn_before = agent.next_turn_id;

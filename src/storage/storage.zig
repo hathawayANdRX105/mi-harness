@@ -23,18 +23,14 @@ const archive = @import("archive.zig");
 /// 历史可能含敏感 prompt/工具输出；数据库文件先以 0600 创建。
 const secret_file_permissions: std.Io.Dir.Permissions = if (builtin.os.tag == .windows) .default_file else @fromBackingInt(@intCast(0o600));
 
-const schema_version: i64 = 3;
+const schema_version: i64 = 5;
 
-/// 当前 schema（v3）。新增列/表必须同时递增 schema_version 并补迁移分支；
-/// `open()` 不认识的版本直接拒绝，不会静默升级。
+/// 当前 schema 为 v5。会话历史和 provider profiles 共享同一个用户私有文件。
+/// 新版本在现有表之后追加迁移，不重写历史记录。
 ///
-/// v2 增加会话元数据（title/archived_at/last_active_at/last_stop/workspace_id）
-/// 与 `workspaces`。工作区是 cwd 的稳定分组：会话的 workspace 由
-/// `saveCwd` 按规范化 cwd 自动归属，删除工作区只断开引用（SET NULL）。
-///
-/// v3 增加 `session_archives`：归档时把 entries 序列化为 JSONL，zstd (level 3)
-/// 压缩成冷文件 `<db_dir>/archives/<id>.jsonl.zst` 并校验 sha256，原 entries 删除；
-/// 恢复时解压校验并写回。归档是用户显式动作，不是上下文压缩。
+/// v2 增加会话元数据和 workspaces；v3 增加压缩归档；v4 增加 Harness-owned
+/// provider profiles、模型能力和单实例选择。API 密钥仅保存在 0600 文件里，
+/// profile 目录投影不包含密钥内容。
 const schema_sql =
     \\CREATE TABLE IF NOT EXISTS workspaces (
     \\    id          INTEGER PRIMARY KEY,
@@ -137,6 +133,18 @@ const migration_v1_to_v2 =
     \\UPDATE sessions SET last_active_at = updated_at WHERE last_active_at IS NULL;
 ;
 
+/// v3 → v4：Harness 拥有的 provider profile、模型能力与实例选择。
+const migration_v3_to_v4 = @embedFile("profiles.sql");
+
+fn applyMigration(conn: *sqlite.Conn, sql: []const u8, version: i64) !void {
+    try conn.exec("BEGIN IMMEDIATE");
+    errdefer conn.exec("ROLLBACK") catch {};
+
+    try conn.exec(sql);
+    try conn.setUserVersion(version);
+    try conn.exec("COMMIT");
+}
+
 /// `listSessions` 的一条会话。字符串字段由调用方释放。
 pub const SessionSummary = struct {
     id: u64,
@@ -182,11 +190,8 @@ pub const Storage = struct {
         SessionNotArchived,
     };
 
-    /// 打开（不存在则创建）数据库并确保 schema 是当前版本。
+    /// 打开数据库并按单调版本升级 Harness-owned schema。
     /// 文件先以 0600 创建；SQLite 创建 WAL/SHM 时会沿用主文件权限。
-    ///
-    /// 版本策略：v0 建完整 v2；v1 原地迁移（加表/列 + 回填 workspace 与
-    /// last_active_at）；其他版本一律拒绝，不静默升级。
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Error!Storage {
         var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = secret_file_permissions }) catch null;
         if (file) |*f| f.close(io);
@@ -196,20 +201,23 @@ pub const Storage = struct {
 
         const version = try conn.userVersion();
         if (version == 0) {
-            try conn.exec(schema_sql);
-            try conn.setUserVersion(schema_version);
+            try applyMigration(&conn, schema_sql, 3);
+            try applyMigration(&conn, migration_v3_to_v4, 4);
         } else if (version == 1) {
-            try conn.exec(migration_v1_to_v2);
-            try conn.setUserVersion(schema_version);
+            try applyMigration(&conn, migration_v1_to_v2, 2);
+            try applyMigration(&conn, migration_v2_to_v3, 3);
+            try applyMigration(&conn, migration_v3_to_v4, 4);
         } else if (version == 2) {
-            try conn.exec(migration_v2_to_v3);
-            try conn.setUserVersion(schema_version);
-        } else if (version == schema_version) {
-            // v3 早期库可能只写了 user_version、漏建归档表；IF NOT EXISTS 幂等补建。
-            try conn.exec(migration_v2_to_v3);
+            try applyMigration(&conn, migration_v2_to_v3, 3);
+            try applyMigration(&conn, migration_v3_to_v4, 4);
+        } else if (version == 3) {
+            try applyMigration(&conn, migration_v3_to_v4, 4);
+        } else if (version == 4 or version == schema_version) {
+            try conn.exec(migration_v3_to_v4);
         } else {
             return error.DbSchemaMismatch;
         }
+        if (version < 5) try applyMigration(&conn, "ALTER TABLE harness_models ADD COLUMN configured INTEGER NOT NULL DEFAULT 1;", 5);
 
         const archive_dir = if (std.fs.path.dirname(path)) |dir|
             try std.fs.path.join(allocator, &.{ dir, "archives" })
@@ -218,7 +226,6 @@ pub const Storage = struct {
         errdefer allocator.free(archive_dir);
 
         var storage = Storage{ .allocator = allocator, .io = io, .conn = conn, .archive_dir = archive_dir };
-        // 旧库（v1 迁移或 v2 早期行）的 workspace 归属回填一次；空库是 no-op。
         try storage.backfillWorkspaces();
         return storage;
     }
