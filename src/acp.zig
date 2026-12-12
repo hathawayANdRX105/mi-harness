@@ -1472,17 +1472,17 @@ const Fixture = struct {
     server: Server = undefined,
 
     fn init(self: *Fixture) !void {
-        try self.initWith(.{ .emit_text = "hi" }, 2); // 模拟流式：先发一个增量
+        try self.initWith(.{ .emit_text = "hi" }); // 模拟流式：先发一个增量
     }
 
-    fn initWith(self: *Fixture, fake: FakeModel, max_iters: u32) !void {
+    fn initWith(self: *Fixture, fake: FakeModel) !void {
         self.tmp = std.testing.tmpDir(.{});
         const db_path = try std.fs.path.resolve(std.testing.allocator, &.{ std.testing.TmpDir.parent_dir_path, self.tmp.sub_path[0..], "sessions.db" });
         defer std.testing.allocator.free(db_path);
         self.storage = try Storage.open(std.testing.allocator, std.testing.io, db_path);
         self.fake = fake;
         self.model = .{ .context = &self.fake, .request_fn = FakeModel.request };
-        self.scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &self.storage, &self.model, &test_tools, max_iters);
+        self.scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &self.storage, &self.model, &test_tools);
         self.server = Server.init(std.testing.allocator, std.testing.io, &self.scheduler);
     }
 
@@ -1912,7 +1912,7 @@ test "session/prompt：工具调用实时发 tool_call 与 tool_call_update 帧"
             .{ .text = "", .tool_calls = &.{.{ .id = "call_1", .name = "echo", .arguments = "{\"text\":\"hi\"}" }} },
             .{ .text = "done" },
         },
-    }, 3);
+    });
     defer f.deinit();
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1970,7 +1970,7 @@ test "session/prompt：工具调用实时发 tool_call 与 tool_call_update 帧"
 
 test "session/prompt：两轮会话落库，session/load 按顺序回放" {
     var f: Fixture = undefined;
-    try f.initWith(.{ .responses = &.{ .{ .text = "first" }, .{ .text = "second" } } }, 2);
+    try f.initWith(.{ .responses = &.{ .{ .text = "first" }, .{ .text = "second" } } });
     defer f.deinit();
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2043,7 +2043,7 @@ const HangingModel = struct {
 
 test "session/cancel：在途 turn 以 cancelled 收尾" {
     var f: Fixture = undefined;
-    try f.initWith(.{ .text = "no cancel" }, 3);
+    try f.initWith(.{ .text = "no cancel" });
     // 换成阻塞型模型
     var hanging = HangingModel{};
     f.model = .{ .context = &hanging, .request_fn = HangingModel.request };

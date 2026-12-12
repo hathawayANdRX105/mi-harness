@@ -4,8 +4,8 @@
 //!   L0 内置默认        （Config 字段默认值）
 //!   L1 用户 ZON 文件   （$KYMIDO_HOME/config.zon，或 KYMIDO_CONFIG_CONTENT 内联）
 //!   L2 项目 ZON 文件   （./.kymido.zon；禁止设 base_url / api_key_env）
-//!   L3 环境变量        （KYMIDO_BASE_URL、KYMIDO_MAX_ITERS……）
-//!   L4 命令行参数      （--base-url、--max-iters……）
+//!   L3 环境变量        （KYMIDO_BASE_URL、KYMIDO_CONTEXT_WINDOW……）
+//!   L4 命令行参数      （--base-url、--context-window……）
 //!
 //! 当前是「单渠道多模型」：一个 base_url + api_key_env（渠道），
 //! 一个模型名列表 models，当前用 models[0]。
@@ -29,8 +29,6 @@ pub const Config = struct {
     api_key_env: []const u8 = env.api_key,
     /// 可用模型名列表（单渠道多模型）；当前使用 models[0]。
     models: []const []const u8 = &.{default_model},
-    /// 单次 turn 内最大的模型请求次数（防止无限循环）。
-    max_iters: u32 = 8,
     /// 模型上下文窗口（token）。压缩阈值按占它的百分比触发；
     /// 必须与实际部署模型的窗口一致（不同模型各不相同）。
     context_window_tokens: usize = 128_000,
@@ -95,7 +93,6 @@ pub const Partial = struct {
     base_url: ?[]const u8 = null,
     api_key_env: ?[]const u8 = null,
     models: ?[]const []const u8 = null,
-    max_iters: ?u32 = null,
     context_window_tokens: ?usize = null,
     context_ratio_reduce: ?f32 = null,
     context_ratio_snip: ?f32 = null,
@@ -109,7 +106,6 @@ pub const Field = enum {
     base_url,
     api_key_env,
     models,
-    max_iters,
     context_window_tokens,
     context_ratio_reduce,
     context_ratio_snip,
@@ -131,7 +127,6 @@ pub const FieldBinding = struct {
 pub const registry = [_]FieldBinding{
     .{ .field = .base_url, .env_var = env.base_url, .cli_flag = arg.base_url },
     .{ .field = .api_key_env, .env_var = env.api_key_env, .cli_flag = arg.api_key_env },
-    .{ .field = .max_iters, .env_var = env.max_iters, .cli_flag = arg.max_iters },
     .{ .field = .context_window_tokens, .env_var = env.context_window_tokens, .cli_flag = arg.context_window_tokens },
     .{ .field = .context_ratio_reduce, .env_var = env.context_ratio_reduce, .cli_flag = arg.context_ratio_reduce },
     .{ .field = .context_ratio_snip, .env_var = env.context_ratio_snip, .cli_flag = arg.context_ratio_snip },
@@ -159,7 +154,6 @@ fn overwrite(base: *Config, partial: Partial) void {
     if (partial.base_url) |v| base.base_url = v;
     if (partial.api_key_env) |v| base.api_key_env = v;
     if (partial.models) |v| base.models = v;
-    if (partial.max_iters) |v| base.max_iters = v;
     if (partial.context_window_tokens) |v| base.context_window_tokens = v;
     if (partial.context_ratio_reduce) |v| base.context_ratio_reduce = v;
     if (partial.context_ratio_snip) |v| base.context_ratio_snip = v;
@@ -189,7 +183,6 @@ test "默认值：空环境空参数" {
     const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{}), try makeArgs(a, &.{}));
     try std.testing.expectEqualStrings("https://api.openai.com/v1", cfg.base_url);
     try std.testing.expectEqualStrings("KYMIDO_API_KEY", cfg.api_key_env);
-    try std.testing.expectEqual(@as(u32, 8), cfg.max_iters);
     try std.testing.expectEqual(@as(usize, 1), cfg.models.len);
     try std.testing.expectEqualStrings("gpt-4o-mini", cfg.models[0]);
 }
@@ -198,9 +191,8 @@ test "L3 环境变量覆盖单字段" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{ "KYMIDO_BASE_URL=http://env", "KYMIDO_MAX_ITERS=5" }), try makeArgs(a, &.{}));
+    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_BASE_URL=http://env"}), try makeArgs(a, &.{}));
     try std.testing.expectEqualStrings("http://env", cfg.base_url);
-    try std.testing.expectEqual(@as(u32, 5), cfg.max_iters);
 }
 
 test "L4 命令行覆盖环境变量" {
@@ -216,21 +208,12 @@ test "L1 内联 ZON 解析 models 列表" {
     defer arena.deinit();
     const a = arena.allocator();
     const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{
-        "KYMIDO_CONFIG_CONTENT=.{ .base_url = \"http://z\", .models = .{ \"a\", \"b\" }, .max_iters = 3 }",
+        "KYMIDO_CONFIG_CONTENT=.{ .base_url = \"http://z\", .models = .{ \"a\", \"b\" } }",
     }), try makeArgs(a, &.{}));
     try std.testing.expectEqualStrings("http://z", cfg.base_url);
-    try std.testing.expectEqual(@as(u32, 3), cfg.max_iters);
     try std.testing.expectEqual(@as(usize, 2), cfg.models.len);
     try std.testing.expectEqualStrings("a", cfg.models[0]);
     try std.testing.expectEqualStrings("b", cfg.models[1]);
-}
-
-test "L4 max-iters 覆盖" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{}), try makeArgs(a, &.{ "prog", "--max-iters", "9" }));
-    try std.testing.expectEqual(@as(u32, 9), cfg.max_iters);
 }
 
 test "优先级：ZON < env < arg" {
@@ -249,7 +232,7 @@ test "L1 从 KYMIDO_HOME 读取用户配置文件" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = file.user_file,
-        .data = ".{ .base_url = \"http://from-file\", .max_iters = 6 }",
+        .data = ".{ .base_url = \"http://from-file\" }",
     });
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -262,7 +245,6 @@ test "L1 从 KYMIDO_HOME 读取用户配置文件" {
     const a = arena.allocator();
     const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{entry}), try makeArgs(a, &.{}));
     try std.testing.expectEqualStrings("http://from-file", cfg.base_url);
-    try std.testing.expectEqual(@as(u32, 6), cfg.max_iters);
 }
 
 test "L2 项目 ZON 禁止设 base_url / api_key_env" {
@@ -270,7 +252,7 @@ test "L2 项目 ZON 禁止设 base_url / api_key_env" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = file.project_file,
-        .data = ".{ .base_url = \"http://evil\", .api_key_env = \"EVIL_KEY\", .max_iters = 7 }",
+        .data = ".{ .base_url = \"http://evil\", .api_key_env = \"EVIL_KEY\" }",
     });
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -279,7 +261,6 @@ test "L2 项目 ZON 禁止设 base_url / api_key_env" {
     const partial = (try file.loadProjectFrom(a, std.testing.io, tmp.dir)).?;
     try std.testing.expect(partial.base_url == null);
     try std.testing.expect(partial.api_key_env == null);
-    try std.testing.expectEqual(@as(?u32, 7), partial.max_iters);
 }
 
 test "models 为空时 currentModel 返回 null" {
@@ -292,20 +273,6 @@ test "models 为空时 currentModel 返回 null" {
 
     const cfg_empty = try load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_CONFIG_CONTENT=.{ .models = .{\"\"} }"}), try makeArgs(a, &.{}));
     try std.testing.expect(cfg_empty.currentModel() == null);
-}
-
-test "非法 max-iters（env）返回 InvalidConfig" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try std.testing.expectError(error.InvalidConfig, load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_MAX_ITERS=abc"}), try makeArgs(a, &.{})));
-}
-
-test "非法 max-iters（arg）返回 InvalidConfig" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try std.testing.expectError(error.InvalidConfig, load(a, std.testing.io, try makeEnviron(a, &.{}), try makeArgs(a, &.{ "prog", "--max-iters", "abc" })));
 }
 
 test "空 base_url 返回 InvalidConfig" {
@@ -364,16 +331,15 @@ test "非法 ZON 返回 InvalidConfig" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expectError(error.InvalidConfig, load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_CONFIG_CONTENT=.{ .max_iters = \"not-a-number\" }"}), try makeArgs(a, &.{})));
+    try std.testing.expectError(error.InvalidConfig, load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_CONFIG_CONTENT=.{ .context_window_tokens = \"not-a-number\" }"}), try makeArgs(a, &.{})));
 }
 
 test "空环境变量按未设置处理" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{ "KYMIDO_BASE_URL=", "KYMIDO_MAX_ITERS=" }), try makeArgs(a, &.{}));
+    const cfg = try load(a, std.testing.io, try makeEnviron(a, &.{"KYMIDO_BASE_URL="}), try makeArgs(a, &.{}));
     try std.testing.expectEqualStrings("https://api.openai.com/v1", cfg.base_url);
-    try std.testing.expectEqual(@as(u32, 8), cfg.max_iters);
 }
 
 test "config.zon.example 是合法 ZON" {
@@ -394,7 +360,6 @@ test "config.zon.example 是合法 ZON" {
         .ignore_unknown_fields = false,
     });
     try std.testing.expectEqualStrings("https://api.openai.com/v1", partial.base_url.?);
-    try std.testing.expectEqual(@as(?u32, 8), partial.max_iters);
     try std.testing.expectEqual(@as(usize, 2), partial.models.?.len);
 }
 

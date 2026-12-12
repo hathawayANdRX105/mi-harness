@@ -22,7 +22,6 @@ pub const Config = struct {
     cwd: []const u8,
     home_dir: ?[]const u8 = null,
     tools: []const @import("tool/root.zig").Tool = &.{},
-    max_iters: u32 = 8,
     model: Model.OpenAiConfig = .{ .base_url = "", .api_key = "", .model = "" },
     context_options: Context.Options = .initial,
 };
@@ -98,7 +97,6 @@ pub const Runtime = struct {
             &self.storage,
             &self.model,
             config.tools,
-            config.max_iters,
         );
         self.scheduler.context_options = config.context_options;
         return self;

@@ -47,7 +47,7 @@ pub const AgentState = enum {
 };
 ```
 
-- `completed / cancelled / failed / max_iters` 不是状态，放 `last_outcome`。
+- `completed / cancelled / failed` 是当前可产生的 `last_outcome`；`max_iters` 只为读取旧库保留，不再产生。
 - `archived` 是 Agent 状态；`deleted` 是从 Scheduler 移除，不是状态。
 - `blocked` 不在当前状态机中；接入 ask/审批时再新增，避免死状态。
 

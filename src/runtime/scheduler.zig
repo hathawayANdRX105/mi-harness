@@ -25,7 +25,6 @@ pub const Scheduler = struct {
     storage: *Storage,
     model: *const Model,
     tools: []const Tool,
-    max_iters: u32,
     /// 压缩策略（窗口/阈值），由 main 从 Config 注入；默认值供测试。
     context_options: Context.Options = .initial,
     /// 已注册的 Agent，key 是 agent id。ACP 的 sessionId 就映射到这里的 id。
@@ -45,8 +44,14 @@ pub const Scheduler = struct {
         Busy,
     };
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, storage: *Storage, model: *const Model, tools: []const Tool, max_iters: u32) Scheduler {
-        return .{ .allocator = allocator, .io = io, .storage = storage, .model = model, .tools = tools, .max_iters = max_iters };
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        storage: *Storage,
+        model: *const Model,
+        tools: []const Tool,
+    ) Scheduler {
+        return .{ .allocator = allocator, .io = io, .storage = storage, .model = model, .tools = tools };
     }
 
     pub fn deinit(self: *Scheduler) void {
@@ -256,7 +261,7 @@ pub const Scheduler = struct {
         const next_id_before = agent.next_id;
         const next_turn_before = agent.next_turn_id;
 
-        const reason = agent.run(self.model, self.tools, input, self.max_iters, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
+        const reason = agent.run(self.model, self.tools, input, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
 
         // 压缩前取消等早退路径不产生记录，不要把空切片写成 turn。
         if (agent.records.items.len > history_start) {
@@ -303,7 +308,7 @@ test "create：跳过已注册和已有历史的 id" {
     try storage.appendTurn(1, &records);
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{});
     defer scheduler.deinit();
     try scheduler.register(Agent{ .id = 2, .allocator = std.testing.allocator });
 
@@ -318,7 +323,7 @@ test "runTurn：把调度层的压缩配置注入 Agent" {
     defer storage.deinit();
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{});
     defer scheduler.deinit();
 
     scheduler.context_options = .{ .window_tokens = 4_096, .thresholds = .{ .budget_reduce = 0.65 } };
@@ -352,7 +357,7 @@ test "restore：rewind 后从全局 next seq 继续，不撞旧分支" {
     _ = try storage.rewind(1, 3, "test");
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{});
     defer scheduler.deinit();
     try scheduler.restore(1);
 
@@ -396,7 +401,7 @@ test "runTurn：append 失败后保留 session 全局 next_id" {
     _ = try storage.rewind(1, 3, "test");
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{});
     defer scheduler.deinit();
     try scheduler.restore(1);
 
@@ -427,7 +432,7 @@ test "tryBeginTurn：全局并发上限为 1，释放后可再次准入" {
     defer storage.deinit();
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{});
     defer scheduler.deinit();
 
     try scheduler.tryBeginTurn();
@@ -444,7 +449,7 @@ test "tryStartAgentTurn：同一 Agent 二次准入 Busy，abort 后恢复" {
     defer storage.deinit();
 
     const model: Model = .{ .context = undefined, .request_fn = unusedRequest };
-    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{}, 1);
+    var scheduler = Scheduler.init(std.testing.allocator, std.testing.io, &storage, &model, &.{});
     defer scheduler.deinit();
     const agent_id = try scheduler.create();
 

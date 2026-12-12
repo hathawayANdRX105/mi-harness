@@ -8,7 +8,6 @@ const Config = @import("root.zig");
 
 pub const base_url = "--base-url";
 pub const api_key_env = "--api-key-env";
-pub const max_iters = "--max-iters";
 pub const context_window_tokens = "--context-window";
 pub const context_ratio_reduce = "--context-ratio-reduce";
 pub const context_ratio_snip = "--context-ratio-snip";
@@ -41,10 +40,6 @@ pub fn load(args: std.process.Args) !Config.Partial {
                         return error.InvalidConfig;
                     }
                     p.api_key_env = value;
-                },
-                .max_iters => p.max_iters = std.fmt.parseInt(u32, value, 10) catch {
-                    if (!builtin.is_test) std.debug.print("命令行参数 {s}={s} 不是合法整数\n", .{ binding.cli_flag, value });
-                    return error.InvalidConfig;
                 },
                 .context_window_tokens => p.context_window_tokens = std.fmt.parseInt(usize, value, 10) catch {
                     if (!builtin.is_test) std.debug.print("命令行参数 {s}={s} 不是合法整数\n", .{ binding.cli_flag, value });

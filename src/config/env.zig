@@ -10,7 +10,6 @@ const Config = @import("root.zig");
 pub const base_url = "KYMIDO_BASE_URL";
 pub const api_key_env = "KYMIDO_API_KEY_ENV";
 pub const models = "KYMIDO_MODELS";
-pub const max_iters = "KYMIDO_MAX_ITERS";
 pub const context_window_tokens = "KYMIDO_CONTEXT_WINDOW";
 pub const context_ratio_reduce = "KYMIDO_CONTEXT_RATIO_REDUCE";
 pub const context_ratio_snip = "KYMIDO_CONTEXT_RATIO_SNIP";
@@ -47,10 +46,6 @@ pub fn load(allocator: std.mem.Allocator, environ: std.process.Environ) !Config.
         switch (binding.field) {
             .base_url => p.base_url = value,
             .api_key_env => p.api_key_env = value,
-            .max_iters => p.max_iters = std.fmt.parseInt(u32, value, 10) catch {
-                if (!builtin.is_test) std.debug.print("环境变量 {s}={s} 不是合法整数\n", .{ binding.env_var, value });
-                return error.InvalidConfig;
-            },
             .context_window_tokens => p.context_window_tokens = std.fmt.parseInt(usize, value, 10) catch {
                 if (!builtin.is_test) std.debug.print("环境变量 {s}={s} 不是合法整数\n", .{ binding.env_var, value });
                 return error.InvalidConfig;
