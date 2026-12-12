@@ -1,0 +1,25 @@
+[package]
+name = "mi-harness-grep-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[lib]
+name = "mi_harness_grep_ffi"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+grep-regex = "0.1.14"
+grep-matcher = "0.1.9"
+grep-searcher = "0.1.17"
+ignore = "0.4.34"
+globset = "0.4.22"
+rayon = "1.11.0"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
