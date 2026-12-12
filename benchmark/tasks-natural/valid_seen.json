@@ -1,0 +1,1 @@
+[{"id":"config-boundary","task_type":"grep_code_search","question":"只分析，不修改文件。项目目录里的 .kymido.zon 能否覆盖模型端点和密钥环境变量名？追踪配置加载和限制发生的位置，说明使用的两个加载函数、被限制的字段、各层覆盖顺序，并给出相对路径与行号。","expected":["src/config/root.zig","src/config/file.zig","loadProject","loadProjectFrom","base_url","api_key_env"]}]

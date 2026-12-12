@@ -8,7 +8,7 @@
 //!   与内置工具 registry。契约放这里而不是单独文件：它是整个模块的定义，
 //!   读工具实现的人从入口就能看到要实现什么。
 //! - `utils.zig`：内置实现共用的 helper（参数解析、路径边界、测试夹具）。
-//! - `read.zig` / `write.zig` / `grep.zig` / `bash.zig`：四个内置工具。
+//! - `read.zig` / `write.zig` / `grep/grep.zig` / `bash.zig`：四个内置工具。
 //!
 //! 工具不是编译项，也不需要用户配置，所以 registry 在这里硬编码。
 
@@ -86,7 +86,7 @@ pub const Tool = struct {
 
 const read = @import("read.zig");
 const write = @import("write.zig");
-const grep = @import("grep.zig");
+const grep = @import("grep/grep.zig");
 const bash = @import("bash.zig");
 
 /// 注册顺序就是发给模型的顺序。

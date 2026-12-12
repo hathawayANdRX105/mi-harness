@@ -1,5 +1,7 @@
 .zig-cache/
 zig-out/
+/integration/grep/target/
+__pycache__/
 agent-*.jsonl
 sessions.db
 sessions.db-*

@@ -255,6 +255,7 @@ pub const Scheduler = struct {
         const history_start = agent.records.items.len;
         const next_id_before = agent.next_id;
         const next_turn_before = agent.next_turn_id;
+
         const reason = agent.run(self.model, self.tools, input, self.max_iters, observer, control, .{ .io = self.io, .cwd = self.cwdOf(agent_id) });
 
         // 压缩前取消等早退路径不产生记录，不要把空切片写成 turn。

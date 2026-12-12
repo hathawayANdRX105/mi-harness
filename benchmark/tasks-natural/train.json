@@ -1,0 +1,1 @@
+[{"id":"tool-contract","task_type":"grep_code_search","question":"只分析，不修改文件。追踪内置 grep 工具从参数定义到发给模型的链路：哪几个文件分别维护注册表、grep 参数、以及 Chat Completions 的工具 schema？给出注册表名、两个 schema 构造函数名和相对路径，并附相关行号。","expected":["src/tool/root.zig","registry","src/tool/grep/grep.zig","src/model.zig","buildTools","parametersSchema"]}]

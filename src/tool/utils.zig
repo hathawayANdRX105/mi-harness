@@ -12,24 +12,51 @@ const Value = Json.Value;
 /// 每次调用解析一次 arguments（必需字段已由 dispatch 按 schema 校验）。
 pub const Args = struct {
     parsed: std.json.Parsed(Value),
-    object: ?*const Json.ObjectMap,
 
     pub fn init(allocator: std.mem.Allocator, call: Tool.Call) !Args {
-        var parsed = std.json.parseFromSlice(Value, allocator, call.arguments, .{}) catch return error.Failed;
-        errdefer parsed.deinit();
-        const object: ?*const Json.ObjectMap = if (parsed.value == .object) &parsed.value.object else null;
-        return .{ .parsed = parsed, .object = object };
+        const parsed = std.json.parseFromSlice(Value, allocator, call.arguments, .{}) catch return error.Failed;
+        return .{ .parsed = parsed };
     }
 
     pub fn deinit(self: *Args) void {
         self.parsed.deinit();
     }
 
+    // 参数对象每次现取：Args 会按值返回/传递，缓存指向副本内部的指针会悬空。
+    // ObjectMap 按值拷贝是安全的，它的条目仍指向 parse 的 arena。
+
     pub fn string(self: Args, name: []const u8) ?[]const u8 {
-        const object = self.object orelse return null;
+        const object = switch (self.parsed.value) {
+            .object => |map| map,
+            else => return null,
+        };
         const value = object.get(name) orelse return null;
         return switch (value) {
             .string => |s| s,
+            else => null,
+        };
+    }
+
+    pub fn boolean(self: Args, name: []const u8) ?bool {
+        const object = switch (self.parsed.value) {
+            .object => |map| map,
+            else => return null,
+        };
+        const value = object.get(name) orelse return null;
+        return switch (value) {
+            .bool => |b| b,
+            else => null,
+        };
+    }
+
+    pub fn integer(self: Args, name: []const u8) ?i64 {
+        const object = switch (self.parsed.value) {
+            .object => |map| map,
+            else => return null,
+        };
+        const value = object.get(name) orelse return null;
+        return switch (value) {
+            .integer => |n| n,
             else => null,
         };
     }
