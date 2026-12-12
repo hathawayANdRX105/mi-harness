@@ -86,7 +86,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // ── 5. 调度 ────────────────────────────────────────────────────
     // 调度层只负责「注册 Agent / 跑一个 turn / 落盘」，循环逻辑在 Agent 里。
     // 工具注册表是硬编码的：工具不是编译项，也不需要用户配置。
-    var scheduler = Scheduler.init(gpa_allocator, io, &storage, &model, tool_registry, cfg.max_iters);
+    var scheduler = Scheduler.init(gpa_allocator, io, &storage, &model, tool_registry);
     defer scheduler.deinit();
     // 压缩阈值按窗口占比触发；窗口与五档比例都来自配置层。
     scheduler.context_options = .{

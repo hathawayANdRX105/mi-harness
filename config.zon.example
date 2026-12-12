@@ -26,8 +26,4 @@
     // 示例: .{ "gpt-4o-mini", "gpt-4o" }
     .models = .{ "gpt-4o-mini", "gpt-4o" },
 
-    // 单次 turn 内最大的模型请求次数（防止无限循环）。
-    // 示例: 8
-    // 注意: 到上限后 turn 以 max_iters 结束；太小会过早截断多步任务。
-    .max_iters = 8,
 }

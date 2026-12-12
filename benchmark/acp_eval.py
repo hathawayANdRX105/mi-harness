@@ -126,7 +126,6 @@ class AcpClient:
             KYMIDO_API_KEY_ENV="KYMIDO_API_KEY",
             KYMIDO_API_KEY=token,
             KYMIDO_MODELS=model,
-            KYMIDO_MAX_ITERS="16",
         )
         self.stderr = os.fdopen(os.open(home / "stderr.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
         self.process = subprocess.Popen(

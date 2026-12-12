@@ -219,7 +219,7 @@ test "live：一个完整 turn，模型调用 read 读文件" {
     }
     const model = openai.model();
 
-    var scheduler = Scheduler.init(std.testing.allocator, io, &storage, &model, tool.registry, 4);
+    var scheduler = Scheduler.init(std.testing.allocator, io, &storage, &model, tool.registry);
     defer scheduler.deinit();
     const agent_id = try scheduler.create();
     try scheduler.setCwd(agent_id, cwd);
@@ -364,7 +364,7 @@ test "live：S3 摘要检查点写入后，真实 turn 继续可用" {
 
     // 压缩后用真实模型跑一个 turn：证明检查点视图可被端点接受。
     agent.context_options = options;
-    const reason = agent.run(&model, &.{}, "Reply with the single word: ok", 2, .{}, .{}, .{ .io = io, .cwd = "." });
+    const reason = agent.run(&model, &.{}, "Reply with the single word: ok", .{}, .{}, .{ .io = io, .cwd = "." });
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
     std.debug.print("[live] 压缩后 turn 完成，新增 {d} 条记录\n", .{agent.records.items.len - summary_index.? - 1});
 }
@@ -503,7 +503,7 @@ test "live：压缩后模型能从摘要里取回关键事实" {
     std.debug.print("\n[live] 事实保留测试：检查点摘要前 120 字: {s}\n", .{summary_preview[0..@min(summary_preview.len, 120)]});
 
     // 压缩后用真实模型提问：答案只能来自摘要（事实所在 turn 已不在原文尾部）。
-    const reason = agent.run(&model, &.{}, "项目部署代号是什么？只回答代号。", 2, .{}, .{}, .{ .io = io, .cwd = "." });
+    const reason = agent.run(&model, &.{}, "项目部署代号是什么？只回答代号。", .{}, .{}, .{ .io = io, .cwd = "." });
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
 
     var answer: []const u8 = "";

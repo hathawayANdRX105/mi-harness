@@ -17,6 +17,7 @@ const system_prompt: []const u8 = "You are a helpful coding agent.";
 pub const StopReason = union(enum) {
     completed,
     cancelled,
+    /// 历史库兼容：不再产生，只用于读取旧 turn。
     max_iters,
     failed: []const u8,
 };
@@ -135,14 +136,13 @@ pub const Control = struct {
 
 /// run 循环的上下文。它不是 FSM 状态，状态在 Agent 上。
 /// 只装循环携带的临时量：turn 序号、回滚基线、结局原因、input 是否落盘、
-/// 迭代计数、当前响应。响应内存在这里持有，turn 结束后释放。
+/// 当前响应。响应内存在这里持有，turn 结束后释放。
 const TurnCtx = struct {
     allocator: std.mem.Allocator,
     turn_id: u64,
     start_len: usize,
     terminal: ?StopReason = null,
     has_input: bool = false,
-    iter: u32 = 0,
     response: ?Model.Response = null,
 
     fn deinitResponse(self: *TurnCtx) void {
@@ -343,7 +343,6 @@ pub const Agent = struct {
         model: *const Model,
         tools: []const Tool,
         input: []const u8,
-        max_iters: u32,
         observer: Observer,
         control: Control,
         env: Tool.Env,
@@ -368,7 +367,7 @@ pub const Agent = struct {
             // 先做当前状态的事：工作函数的返回值就是"刚发生了什么"。
             const happened: AgentEvent = switch (self.state) {
                 .preparing => self.preparing(&ctx, model, input, control),
-                .modeling => self.modeling(&ctx, model, tools, observer, control, max_iters),
+                .modeling => self.modeling(&ctx, model, tools, observer, control),
                 .tooling => self.tooling(&ctx, tools, observer, env, control),
                 .cancelling => .turn_stopped,
                 .persisting => {
@@ -478,18 +477,11 @@ pub const Agent = struct {
         tools: []const Tool,
         observer: Observer,
         control: Control,
-        max_iters: u32,
     ) AgentEvent {
         if (control.cancelled() or self.turnCancelled()) {
             ctx.terminal = .cancelled;
             return .cancel_requested;
         }
-
-        if (ctx.iter >= max_iters) {
-            ctx.terminal = .max_iters;
-            return .turn_stopped;
-        }
-        ctx.iter += 1;
 
         const response = model.request(ctx.allocator, .{
             .history = self.records.items,
@@ -855,7 +847,7 @@ test "run：记录 reasoning，空 assistant 不落盘" {
     var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
-    const reason = agent.run(&model, &.{}, "hi", 3, .{}, .{}, testEnv());
+    const reason = agent.run(&model, &.{}, "hi", .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
     // input, reasoning, turn_end
     try std.testing.expectEqual(@as(usize, 3), agent.records.items.len);
@@ -870,7 +862,7 @@ test "run：模型失败也补 turn_end" {
     var agent = Agent{ .id = 1, .allocator = std.testing.allocator };
     defer agent.deinit();
 
-    const reason = agent.run(&model, &.{}, "hi", 3, .{}, .{}, testEnv());
+    const reason = agent.run(&model, &.{}, "hi", .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(reason) == .failed);
     try std.testing.expectEqual(@as(usize, 2), agent.records.items.len); // input, turn_end
     try std.testing.expect(std.meta.activeTag(agent.records.items[1].part) == .turn_end);
@@ -985,7 +977,7 @@ test "run：超阈值先写压缩检查点，再发本轮请求" {
     } };
     const model = Model{ .context = &fake, .request_fn = FakeModel.request };
 
-    const reason = agent.run(&model, &.{}, "继续", 3, .{}, .{}, testEnv());
+    const reason = agent.run(&model, &.{}, "继续", .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
 
     // 检查点应位于本轮 input 之前，until 是第一轮最后一条记录。
@@ -1026,7 +1018,7 @@ test "Agent 状态机：tool_call 往返后 completed，Turn 只保留载体" {
     try std.testing.expectEqual(AgentState.preparing, agent.state);
     try std.testing.expectEqual(turn_id, agent.active_turn.?.id);
 
-    const reason = agent.run(&model, &.{}, "hi", 3, .{}, .{}, testEnv());
+    const reason = agent.run(&model, &.{}, "hi", .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(reason) == .completed);
     // 返回时停在 persisting，idle 由 finishTurn 收尾，Scheduler 也这么做。
     agent.finishTurn(.completed);
@@ -1069,7 +1061,6 @@ test "Agent 状态机：取消与归档路径" {
         &model,
         &.{tool},
         "hi",
-        3,
         .{},
         .{ .cancel = &cancel_flag },
         testEnv(),
@@ -1084,7 +1075,7 @@ test "Agent 状态机：取消与归档路径" {
     // archived 下开不了 turn。
     agent.setArchived(true);
     try std.testing.expectEqual(AgentState.archived, agent.state);
-    const blocked = agent.run(&model, &.{}, "while archived", 3, .{}, .{}, testEnv());
+    const blocked = agent.run(&model, &.{}, "while archived", .{}, .{}, testEnv());
     try std.testing.expect(std.meta.activeTag(blocked) == .failed);
     try std.testing.expectEqual(AgentState.archived, agent.state);
     agent.setArchived(false);
@@ -1102,7 +1093,6 @@ test "run：压缩前取消不产生空 turn" {
         &model,
         &.{},
         "cancelled before input",
-        3,
         .{},
         .{ .cancel = &cancel_flag },
         testEnv(),
